@@ -1,0 +1,17 @@
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "repo-launchpad-agent"
+version = "0.1.0"
+description = "Sandboxed launch, independent acceptance and replayable delivery for real repositories"
+readme = "README.md"
+requires-python = ">=3.11"
+dependencies = []
+
+[project.scripts]
+launchpad = "launchpad.cli:main"
+
+[tool.setuptools.package-data]
+launchpad = ["catalog.json"]

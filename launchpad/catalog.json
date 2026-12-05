@@ -1,0 +1,31 @@
+[
+  {
+    "name": "HTTP request echo",
+    "url": "https://github.com/mendhak/docker-http-https-echo",
+    "commit": "184fd2ab87a9dfbac4d25f1260f6028df855aead",
+    "context": ".",
+    "dockerfile": "Dockerfile",
+    "build_network": "default",
+    "official_bases": ["node:26-alpine"],
+    "ports": [8080, 8081],
+    "env_options": {"HTTP_PORT": ["8080", "8081"]},
+    "checks": [
+      {"method": "GET", "path": "/", "status": 200, "contains": "\"method\""},
+      {"method": "POST", "path": "/launchpad", "body": {"trial": "replay"}, "status": 200, "contains": "replay"}
+    ]
+  },
+  {
+    "name": "Traefik Whoami",
+    "url": "https://github.com/traefik/whoami",
+    "commit": "1ce75d01b6978863647da42557a707a479da3a51",
+    "context": ".",
+    "dockerfile": "Dockerfile",
+    "build_network": "default",
+    "official_bases": ["golang:1-alpine"],
+    "ports": [80],
+    "checks": [
+      {"method": "GET", "path": "/", "status": 200, "contains": "Hostname:"},
+      {"method": "GET", "path": "/health", "status": 200}
+    ]
+  }
+]

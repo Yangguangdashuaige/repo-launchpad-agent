@@ -1,0 +1,8 @@
+.launchpad/
+__pycache__/
+*.pyc
+.venv/
+.env
+dist/
+build/
+*.egg-info/

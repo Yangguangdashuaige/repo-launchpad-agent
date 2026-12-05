@@ -1,0 +1,274 @@
+"""Durable stage machine. Model output can never become a shell command."""
+import hashlib
+import json
+import os
+import shutil
+import stat
+import time
+import zipfile
+from pathlib import Path, PurePosixPath, PureWindowsPath
+
+from . import replay
+from .agents import AcceptanceAgent, DeployAgent, Model
+from .spec import Cancelled, LaunchError, require
+
+
+def remove_managed(root, child):
+    root, child = root.resolve(), child.resolve()
+    require(child != root and child.is_relative_to(root), "Cleanup path escaped its workspace")
+    if child.is_dir():
+        def retry_readonly(function, name, failure):
+            if os.name != "nt" or not isinstance(failure[1], PermissionError):
+                raise failure[1]
+            path = Path(name).resolve()
+            require(path.is_relative_to(child), "Read-only cleanup path escaped its workspace")
+            path.chmod(stat.S_IWRITE)
+            function(name)
+        shutil.rmtree(child, onerror=retry_readonly)
+    elif child.exists():
+        child.unlink()
+
+
+def safe_unpack(archive, destination):
+    with zipfile.ZipFile(archive) as zf:
+        entries = zf.infolist()
+        require(len(entries) <= 20_000 and sum(i.file_size for i in entries) <= 150 * 1024 * 1024,
+                "Repository snapshot exceeds the trial size limit")
+        for info in entries:
+            name = info.orig_filename
+            path = PurePosixPath(name)
+            require(path.parts and not path.is_absolute() and not {"..", ".git"}.intersection(p.lower() for p in path.parts)
+                    and "\\" not in name and ":" not in name and "\x00" not in name
+                    and not any(PureWindowsPath(part).is_reserved() or part.endswith((".", " ")) for part in path.parts)
+                    and not stat.S_ISLNK(info.external_attr >> 16),
+                    "Repository archive contains an unsupported path or symlink")
+            target = destination.joinpath(*path.parts)
+            require(target.resolve().is_relative_to(destination.resolve()), "Repository path escapes workspace")
+            if info.is_dir():
+                target.mkdir(parents=True, exist_ok=True)
+            else:
+                target.parent.mkdir(parents=True, exist_ok=True)
+                with zf.open(info) as source, target.open("xb") as out:
+                    shutil.copyfileobj(source, out)
+                if os.name != "nt" and info.external_attr >> 16 & 0o111:
+                    target.chmod(0o755)
+
+
+class Engine:
+    def __init__(self, store, emit=lambda *_: None):
+        self.store, self.emit = store, emit
+
+    def record(self, identity, stage, memory, **detail):
+        self.store.update(identity, stage, memory, **detail)
+        self.emit(identity, stage, detail)
+
+    def run(self, identity, *, resume=False, pause_after_build=False):
+        with self.store.lease(identity):
+            job = self.store.read(identity)
+            if job["stage"] in {"delivered", "expired"} or not resume and job["stage"] != "queued":
+                return job
+            if resume:
+                self.store.cancellation(identity, False)
+            memory = job["checkpoint"]
+            worker = self.store.work(identity)
+            payload, entry = job["payload"], job["payload"]["entry"]
+
+            def stop():
+                if self.store.read(identity)["cancel"]:
+                    raise Cancelled("Cancelled by user")
+
+            trial = replay.Sandbox(f"launchpad-{identity}-trial", stop)
+            clean = replay.Sandbox(f"launchpad-{identity}-clean", stop)
+            image_tag = f"repo-launchpad/job:{identity}"
+            candidate, delivered = worker / "candidate.zip", worker / "delivery.zip"
+            old_attempt = int(memory.get("attempt", 0))
+            try:
+                stop()
+                for sandbox in (trial, clean):
+                    sandbox.down()
+                source = worker / "source"
+                if not memory.get("source_ready") or not source.is_dir():
+                    self.record(identity, "checkout", memory, commit=entry["commit"])
+                    self.checkout(entry, worker, stop)
+                    memory["source_ready"] = True
+                    self.record(identity, "source_ready", memory)
+                if memory.get("image_id"):
+                    try:
+                        trial.docker("image", "inspect", memory["image_id"])
+                        self.record(identity, "image_reused", memory, image=memory["image_id"])
+                    except replay.RuntimeFailure:
+                        for key in ("image_id", "candidate_ready", "trial_passed", "trial_results"):
+                            memory.pop(key, None)
+                if not memory.get("image_id"):
+                    self.record(identity, "building", memory)
+                    context = source / entry.get("context", ".")
+                    dockerfile = context / entry.get("dockerfile", "Dockerfile")
+                    require(dockerfile.is_file(), "Pinned project has no catalog Dockerfile")
+                    mirror_args = []
+                    if os.environ.get("LAUNCHPAD_OFFICIAL_IMAGES_FROM_ECR") == "1":
+                        for base in entry.get("official_bases", []):
+                            mirror_args.extend(("--build-context", f"{base}=docker-image://public.ecr.aws/docker/library/{base}"))
+                    trial.docker("build", "--progress", "plain", "--network", entry.get("build_network", "none"),
+                                 "--label", "io.repo-launchpad=managed", "--tag", image_tag,
+                                 *mirror_args, "--file", str(dockerfile), str(context), timeout=600)
+                    memory["image_id"] = trial.docker("image", "inspect", "--format", "{{.Id}}", image_tag)
+                    require(memory["image_id"].startswith("sha256:"), "Docker did not return a pinned image ID")
+                    self.record(identity, "built", memory, image=memory["image_id"])
+                if pause_after_build:
+                    self.record(identity, "paused", memory, reason="User requested checkpoint after build")
+                    return self.store.read(identity)
+
+                if not memory.get("relay_id") or not memory.get("candidate_ready"):
+                    try:
+                        memory["relay_id"] = trial.docker("image", "inspect", "--format", "{{.Id}}", replay.RELAY_IMAGE)
+                    except replay.RuntimeFailure:
+                        trial.docker("pull", replay.RELAY_IMAGE, timeout=180)
+                        memory["relay_id"] = trial.docker("image", "inspect", "--format", "{{.Id}}", replay.RELAY_IMAGE)
+
+                if not memory.get("candidate_ready") or not candidate.is_file():
+                    observations = self.inspect(source, entry)
+                    model = Model() if payload["mode"] == "model" else None
+                    deployer, verifier = DeployAgent(model), AcceptanceAgent(model)
+                    if "checks" not in memory:
+                        memory["checks"] = verifier.design(entry, observations, payload["requirement"])
+                        self.record(identity, "acceptance_plan", memory, mode=payload["mode"], checks=memory["checks"])
+                    if "deployment" not in memory:
+                        memory["deployment"] = deployer.propose(entry, observations)
+                        memory["attempt"] = 1
+                        self.record(identity, "deployment_plan", memory, deployment=memory["deployment"])
+                    if not memory.get("trial_passed"):
+                        while True:
+                            stop()
+                            self.record(identity, "trial", memory, attempt=memory["attempt"])
+                            try:
+                                port = trial.up(memory["image_id"], memory["deployment"], memory["relay_id"])
+                                results = replay.verify(port, memory["checks"], stop)
+                            except replay.RuntimeFailure as error:
+                                results = [{"passed": False, "error": str(error)[-800:]}]
+                            if all(result["passed"] for result in results):
+                                memory.update(trial_passed=True, trial_results=results)
+                                self.record(identity, "trial_passed", memory, checks=results)
+                                break
+                            evidence = {"checks": results, "logs": trial.logs()}
+                            self.record(identity, "rejected", memory, evidence=evidence, attempt=memory["attempt"])
+                            require(memory["attempt"] < 2, "Acceptance failed after bounded revision; see the evidence in events")
+                            revised = deployer.propose(entry, observations, memory["deployment"], evidence)
+                            require((revised["port"], revised["env"]) != (memory["deployment"]["port"], memory["deployment"]["env"]),
+                                    "Deployment agent did not produce a different approved configuration")
+                            memory.update(deployment=revised, attempt=2)
+                            self.record(identity, "revised", memory, deployment=revised)
+                    self.record(identity, "packaging", memory)
+                    self.pack(entry, trial, worker, candidate, memory, stop)
+                    memory["candidate_ready"] = True
+                    self.record(identity, "candidate_ready", memory)
+
+                # Never keep the initial environment as the deliverable. The final
+                # smoke test uses the zip's own image and manifest, not source files.
+                trial.down()
+                self.record(identity, "clean_room", memory)
+                manifest, port, results = replay.reproduce(candidate, clean)
+                require(all(item["passed"] for item in results), f"Clean-room replay failed: {json.dumps(results)[:1500]}")
+                report = {"repository": manifest["repo"], "commit": manifest["commit"], "image": manifest["image_id"],
+                          "mode": payload["mode"], "attempts": memory["attempt"], "trial": memory["trial_results"],
+                          "clean_room": results, "checked_at": time.time()}
+                stop()
+                # Publish atomically. Keep the candidate for resume if a process
+                # dies between file publication and the SQLite state transaction.
+                publication = worker / "delivery.partial"
+                with candidate.open("rb") as source_zip, publication.open("wb") as final_zip:
+                    while chunk := source_zip.read(1024 * 1024):
+                        stop()
+                        final_zip.write(chunk)
+                with zipfile.ZipFile(publication, "a", compression=zipfile.ZIP_DEFLATED) as bundle:
+                    bundle.writestr("report.json", json.dumps(report, indent=2))
+                stop()
+                publication.replace(delivered)
+                memory.update(preview=f"http://127.0.0.1:{port}/", bundle=str(delivered), report=report)
+                self.record(identity, "delivered", memory, expires=time.time() + payload["ttl"],
+                            preview=memory["preview"], bundle=memory["bundle"], resumed=resume or old_attempt > 0)
+            except (LaunchError, replay.RuntimeFailure, OSError, ValueError, KeyError, zipfile.BadZipFile, KeyboardInterrupt) as error:
+                stage = "cancelled" if isinstance(error, Cancelled) else "paused" if isinstance(error, KeyboardInterrupt) else "failed"
+                self.record(identity, stage, memory, error=str(error)[-2_500:] or "Interrupted")
+                for sandbox in (trial, clean):
+                    try:
+                        sandbox.down()
+                    except replay.RuntimeFailure as cleanup:
+                        self.record(identity, stage, memory, cleanup_error=str(cleanup)[-1_000:])
+            return self.store.read(identity)
+
+    def checkout(self, entry, worker, stop):
+        git_dir, snap, stage, source = (worker / name for name in ("fetch.git", "source.zip", "source.partial", "source"))
+        for path in (git_dir, snap, stage, source):
+            remove_managed(worker, path)
+        try:
+            replay.command(["git", "init", "--bare", str(git_dir)], cancel=stop)
+            git = ["git", "-C", str(git_dir), "-c", "credential.helper=", "-c", "core.hooksPath=/dev/null",
+                   "-c", "protocol.file.allow=never", "-c", "http.followRedirects=false"]
+            replay.command([*git, "fetch", "--depth=1", "--no-tags", entry["url"] + ".git", entry["commit"]], timeout=150, cancel=stop)
+            actual = replay.command([*git, "rev-parse", "FETCH_HEAD"], cancel=stop)
+            require(actual == entry["commit"], "Fetched commit does not match the trusted catalog")
+            replay.command([*git, "archive", "--format=zip", f"--output={snap}", actual], cancel=stop)
+            stage.mkdir()
+            safe_unpack(snap, stage)
+            require(stage.resolve().is_relative_to(worker.resolve()) and source.resolve().is_relative_to(worker.resolve()),
+                    "Checkout paths escaped workspace")
+            stage.replace(source)
+        finally:
+            for path in (git_dir, snap, stage):
+                remove_managed(worker, path)
+
+    @staticmethod
+    def inspect(source, entry):
+        context = source / entry.get("context", ".")
+        paths = [source / "README.md", context / "README.md", context / entry.get("dockerfile", "Dockerfile"),
+                 context / "package.json", context / "pyproject.toml", context / "src" / "index.js"]
+        docs = {}
+        for path in dict.fromkeys(paths):
+            if path.is_file():
+                with path.open("rb") as f:
+                    docs[path.relative_to(source).as_posix()] = f.read(6_000).decode("utf-8", "replace")
+        return docs
+
+    @staticmethod
+    def pack(entry, sandbox, worker, candidate, memory, stop):
+        img_tar, partial = worker / "image.tar", worker / "candidate.partial"
+        try:
+            size = int(sandbox.docker("image", "inspect", "--format", "{{.Size}}", memory["image_id"]))
+            require(size <= replay.MAX_IMAGE, "Image too large to deliver")
+            sandbox.docker("image", "save", "--output", str(img_tar), memory["image_id"], memory["relay_id"], timeout=180)
+            require(img_tar.stat().st_size <= replay.MAX_IMAGE, "Image archive too large to deliver")
+            digest = hashlib.sha256()
+            with img_tar.open("rb") as source:
+                while chunk := source.read(1024 * 1024):
+                    stop()
+                    digest.update(chunk)
+            manifest = {"schema": 1, "repo": entry["url"], "commit": entry["commit"], "image_id": memory["image_id"],
+                        "relay_id": memory["relay_id"], "image_sha256": digest.hexdigest(),
+                        "deployment": memory["deployment"], "checks": memory["checks"]}
+            with zipfile.ZipFile(partial, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=1) as bundle:
+                bundle.write(img_tar, "image.tar")
+                bundle.write(Path(replay.__file__), "replay.py")
+                bundle.writestr("manifest.json", json.dumps(manifest, indent=2))
+                bundle.writestr("README.txt", "Repo Launchpad trial bundle\n\nOnly execute bundles from sources you trust.\n"
+                                "Extract replay.py and run: python replay.py delivery.zip\n"
+                                "Requires Python 3.11+ and Docker Desktop/Engine for the original image architecture.\n"
+                                "The image is included. No dependency download or Git checkout is required.\n")
+            stop()
+            partial.replace(candidate)
+        finally:
+            for path in (img_tar, partial):
+                remove_managed(worker, path)
+
+    def expire(self, identity, force=False):
+        with self.store.lease(identity):
+            job = self.store.read(identity)
+            if job["stage"] != "delivered" or not force and job["expires"] > time.time():
+                return False
+            replay.Sandbox(f"launchpad-{identity}-clean").down()
+            worker = self.store.work(identity)
+            for path in (worker / "source", worker / "candidate.zip"):
+                remove_managed(worker, path)
+            memory = job["checkpoint"]
+            memory.pop("preview", None)
+            self.record(identity, "expired", memory, bundle=memory["bundle"])
+            return True

@@ -1,0 +1,247 @@
+"""Portable verifier and isolated preview runner. Copied into every trial bundle."""
+import argparse
+import hashlib
+import http.client
+import json
+import re
+import subprocess
+import tempfile
+import time
+import uuid
+import zipfile
+from pathlib import Path
+
+
+MAX_IMAGE = 512 * 1024 * 1024
+RELAY_IMAGE = "python:3.12-slim"
+RELAY = '''
+import selectors, socket, socketserver, sys, threading
+host, port = sys.argv[1], int(sys.argv[2])
+slots = threading.BoundedSemaphore(32)
+class Handler(socketserver.BaseRequestHandler):
+    def handle(self):
+        if not slots.acquire(blocking=False):
+            return
+        try:
+            with socket.create_connection((host, port), timeout=5) as upstream, selectors.DefaultSelector() as io:
+                self.request.settimeout(12)
+                upstream.settimeout(12)
+                io.register(self.request, selectors.EVENT_READ, upstream)
+                io.register(upstream, selectors.EVENT_READ, self.request)
+                while io.get_map():
+                    events = io.select(25)
+                    if not events:
+                        break
+                    for key, _ in events:
+                        data = key.fileobj.recv(65536)
+                        if data:
+                            key.data.sendall(data)
+                        else:
+                            io.unregister(key.fileobj)
+                            key.data.shutdown(socket.SHUT_WR)
+        except OSError:
+            pass
+        finally:
+            slots.release()
+class Server(socketserver.ThreadingTCPServer):
+    daemon_threads = True
+    allow_reuse_address = True
+with Server(('0.0.0.0', 8080), Handler) as server:
+    server.serve_forever()
+'''
+
+
+class RuntimeFailure(Exception):
+    pass
+
+
+def command(args, *, timeout=90, cancel=lambda: None, cwd=None):
+    try:
+        with tempfile.TemporaryFile() as output:
+            with subprocess.Popen(args, stdout=output, stderr=subprocess.STDOUT, cwd=cwd, stdin=subprocess.DEVNULL) as proc:
+                limit = time.monotonic() + timeout
+                try:
+                    while proc.poll() is None:
+                        cancel()
+                        if time.monotonic() >= limit:
+                            raise RuntimeFailure(f"{args[0]} {args[1]} exceeded {timeout}s")
+                        time.sleep(.12)
+                finally:
+                    if proc.poll() is None:
+                        proc.kill()
+                        proc.wait()
+                output.seek(max(0, output.tell() - 64_000))
+                tail = output.read().decode("utf-8", "replace").strip()
+                if proc.returncode:
+                    # Recent BuildKit versions can append long Go stack traces
+                    # after the actionable build error. Keep the actual diagnostic.
+                    key = [line.strip() for line in tail.splitlines() if re.search(
+                        r"\b(error|failed|fatal|denied|timeout|unreachable)\b", line, re.I)]
+                    diagnostic = "\n".join(dict.fromkeys(key[-12:]))[-2_200:] if key else tail[-2_200:]
+                    raise RuntimeFailure(f"{args[0]} {args[1]} exited {proc.returncode}\n{diagnostic}")
+                return tail[-12_000:]
+    except FileNotFoundError:
+        raise RuntimeFailure(f"Executable not found: {args[0]}") from None
+
+
+class Sandbox:
+    def __init__(self, name, cancel=lambda: None):
+        if not re.fullmatch(r"launchpad-[a-z0-9-]{8,48}", name):
+            raise RuntimeFailure("Invalid sandbox name")
+        self.name, self.cancel = name, cancel
+        self.network = f"{name}-net"
+        self.edge = f"{name}-edge"
+        self.relay = f"{name}-relay"
+
+    def docker(self, *args, timeout=90):
+        return command(["docker", *args], timeout=timeout, cancel=self.cancel)
+
+    def down(self):
+        errors = []
+        for args in (("rm", "-f", "-v", self.relay), ("rm", "-f", "-v", self.name),
+                     ("network", "rm", self.network), ("network", "rm", self.edge)):
+            try:
+                command(["docker", *args], timeout=20)
+            except RuntimeFailure as error:
+                if not any(term in str(error).lower() for term in ("no such container", "not found", "no such network")):
+                    errors.append(str(error))
+        if errors:
+            raise RuntimeFailure("Sandbox cleanup failed: " + " | ".join(errors))
+
+    def up(self, image, config, relay_image):
+        self.down()
+        volumes = json.loads(self.docker("image", "inspect", "--format", "{{json .Config.Volumes}}", image))
+        if volumes:
+            raise RuntimeFailure("Images that declare writable volumes are outside this runner's profile")
+        self.docker("network", "create", "--internal", "--label", "io.repo-launchpad=managed", self.network)
+        self.docker("network", "create", "--label", "io.repo-launchpad=managed", self.edge)
+        port = config["port"]
+        args = ["run", "--detach", "--name", self.name, "--label", "io.repo-launchpad=managed",
+                "--pull=never", "--network", self.network,
+                "--cap-drop=ALL", "--security-opt=no-new-privileges", "--read-only",
+                "--tmpfs", "/tmp:rw,noexec,nosuid,nodev,size=64m,mode=1777", "--pids-limit", "128",
+                "--cpus", "1", "--memory", "256m", "--memory-swap", "256m",
+                "--log-opt", "max-size=1m", "--log-opt", "max-file=2"]
+        for key, value in sorted(config["env"].items()):
+            args.extend(["--env", f"{key}={value}"])
+        self.docker(*args, image)
+        self.docker("run", "--detach", "--name", self.relay, "--label", "io.repo-launchpad=managed",
+                    "--pull=never", "--network", self.edge, "--publish", "127.0.0.1::8080",
+                    "--cap-drop=ALL", "--security-opt=no-new-privileges", "--read-only", "--user", "65534:65534",
+                    "--pids-limit", "48", "--memory", "64m", "--memory-swap", "64m", "--cpus", ".5",
+                    "--log-opt", "max-size=1m", "--log-opt", "max-file=2",
+                    relay_image, "python", "-I", "-u", "-c", RELAY, self.name, str(port))
+        self.docker("network", "connect", self.network, self.relay)
+        published = self.docker("port", self.relay, "8080/tcp")
+        match = re.fullmatch(r"127\.0\.0\.1:([0-9]+)", published)
+        if not match:
+            raise RuntimeFailure("Preview must bind to a loopback-only port")
+        return int(match[1])
+
+    def logs(self):
+        try:
+            return self.docker("logs", "--tail", "30", self.name, timeout=10)[-2_000:]
+        except RuntimeFailure:
+            return ""
+
+
+def request(port, item):
+    conn = http.client.HTTPConnection("127.0.0.1", port, timeout=2)
+    try:
+        body = json.dumps(item["body"]) if "body" in item else None
+        conn.request(item["method"], item["path"], body=body,
+                     headers={"Content-Type": "application/json"} if body is not None else {})
+        response = conn.getresponse()
+        raw = response.read(128 * 1024 + 1)
+        truncated = len(raw) > 128 * 1024
+        text = raw[:128 * 1024].decode("utf-8", "replace")
+        ok = response.status == item["status"] and ("contains" not in item or item["contains"] in text)
+        if "json_equals" in item:
+            try:
+                ok = ok and not truncated and json.loads(text) == item["json_equals"]
+            except ValueError:
+                ok = False
+        # Successful response bodies are not persisted. A short failed excerpt helps revision.
+        return {"method": item["method"], "path": item["path"], "expected_status": item["status"],
+                "status": response.status, "passed": ok, **({"excerpt": text[:300]} if not ok else {})}
+    except (OSError, http.client.HTTPException) as error:
+        return {"method": item["method"], "path": item["path"], "status": None,
+                "passed": False, "error": type(error).__name__}
+    finally:
+        conn.close()
+
+
+def verify(port, check_list, cancel=lambda: None, startup_timeout=16):
+    # Wait for transport readiness without duplicating a POST as a retry.
+    limit = time.monotonic() + startup_timeout
+    while True:
+        cancel()
+        ready = request(port, {"method": "GET", "path": "/", "status": 200})
+        if ready["status"] is not None or time.monotonic() >= limit:
+            break
+        time.sleep(.4)
+    results = []
+    for check in check_list:
+        cancel()
+        results.append(request(port, check))
+    return results
+
+
+def manifest_from(archive):
+    info = archive.getinfo("manifest.json")
+    if info.file_size > 100_000:
+        raise RuntimeFailure("Bundle manifest is too large")
+    data = json.loads(archive.read(info))
+    if not isinstance(data, dict) or data.get("schema") != 1 or not all(
+            isinstance(data.get(key), str) and re.fullmatch(r"sha256:[0-9a-f]{64}", data[key])
+            for key in ("image_id", "relay_id")):
+        raise RuntimeFailure("Invalid trial bundle")
+    return data
+
+
+def load_image(path, sandbox):
+    with zipfile.ZipFile(path) as archive, tempfile.TemporaryDirectory() as scratch:
+        delivery = manifest_from(archive)
+        info = archive.getinfo("image.tar")
+        if info.file_size <= 0 or info.file_size > MAX_IMAGE:
+            raise RuntimeFailure("Bundle image exceeds the replay limit")
+        image = Path(scratch) / "image.tar"
+        digest = hashlib.sha256()
+        with archive.open(info) as source, image.open("wb") as target:
+            while chunk := source.read(1024 * 1024):
+                sandbox.cancel()
+                digest.update(chunk)
+                target.write(chunk)
+        if digest.hexdigest() != delivery.get("image_sha256"):
+            raise RuntimeFailure("Bundle image checksum mismatch")
+        sandbox.docker("image", "load", "--input", str(image), timeout=180)
+        sandbox.docker("image", "inspect", delivery["image_id"])
+        sandbox.docker("image", "inspect", delivery["relay_id"])
+        return delivery
+
+
+def reproduce(path, sandbox):
+    delivery = load_image(path, sandbox)
+    port = sandbox.up(delivery["image_id"], delivery["deployment"], delivery["relay_id"])
+    results = verify(port, delivery["checks"], sandbox.cancel)
+    return delivery, port, results
+
+
+def main():
+    parser = argparse.ArgumentParser(description="Verify a trusted Repo Launchpad bundle using Docker")
+    parser.add_argument("bundle", type=Path)
+    args = parser.parse_args()
+    sandbox = Sandbox(f"launchpad-replay-{uuid.uuid4().hex[:12]}")
+    try:
+        manifest, _, results = reproduce(args.bundle, sandbox)
+        print(json.dumps({"repository": manifest["repo"], "checks": results}, indent=2))
+        return 0 if all(item["passed"] for item in results) else 1
+    except (RuntimeFailure, OSError, KeyError, ValueError, zipfile.BadZipFile) as error:
+        print(f"Replay failed: {error}")
+        return 1
+    finally:
+        sandbox.down()
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

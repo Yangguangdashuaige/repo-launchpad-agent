@@ -74,6 +74,16 @@ class Store:
             rows = conn.execute(f"SELECT id FROM jobs WHERE {clause} ORDER BY created", (time.time(),) if expired else ()).fetchall()
         return [row["id"] for row in rows]
 
+    def recent(self, limit=40):
+        with self.db() as conn:
+            rows = conn.execute("SELECT id FROM jobs ORDER BY created DESC LIMIT ?", (limit,)).fetchall()
+        return [self.read(row["id"]) for row in rows]
+
+    def open_previews(self):
+        with self.db() as conn:
+            rows = conn.execute("SELECT id FROM jobs WHERE stage='delivered' ORDER BY created").fetchall()
+        return [row["id"] for row in rows]
+
     def cancellation(self, identity, flag):
         self.read(identity)
         with self.db() as conn:

@@ -55,8 +55,9 @@ def safe_unpack(archive, destination):
 
 
 class Engine:
-    def __init__(self, store, emit=lambda *_: None):
+    def __init__(self, store, emit=lambda *_: None, settings=None):
         self.store, self.emit = store, emit
+        self.settings = settings
 
     def record(self, identity, stage, memory, **detail):
         self.store.update(identity, stage, memory, **detail)
@@ -80,6 +81,8 @@ class Engine:
             trial = replay.Sandbox(f"launchpad-{identity}-trial", stop)
             clean = replay.Sandbox(f"launchpad-{identity}-clean", stop)
             image_tag = f"repo-launchpad/job:{identity}"
+            values = os.environ if self.settings is None else self.settings
+            mirror = values.get("LAUNCHPAD_OFFICIAL_IMAGES_FROM_ECR") == "1"
             candidate, delivered = worker / "candidate.zip", worker / "delivery.zip"
             old_attempt = int(memory.get("attempt", 0))
             try:
@@ -105,7 +108,7 @@ class Engine:
                     dockerfile = context / entry.get("dockerfile", "Dockerfile")
                     require(dockerfile.is_file(), "Pinned project has no catalog Dockerfile")
                     mirror_args = []
-                    if os.environ.get("LAUNCHPAD_OFFICIAL_IMAGES_FROM_ECR") == "1":
+                    if mirror:
                         for base in entry.get("official_bases", []):
                             mirror_args.extend(("--build-context", f"{base}=docker-image://public.ecr.aws/docker/library/{base}"))
                     trial.docker("build", "--progress", "plain", "--network", entry.get("build_network", "none"),
@@ -122,12 +125,16 @@ class Engine:
                     try:
                         memory["relay_id"] = trial.docker("image", "inspect", "--format", "{{.Id}}", replay.RELAY_IMAGE)
                     except replay.RuntimeFailure:
-                        trial.docker("pull", replay.RELAY_IMAGE, timeout=180)
-                        memory["relay_id"] = trial.docker("image", "inspect", "--format", "{{.Id}}", replay.RELAY_IMAGE)
+                        relay_source = f"public.ecr.aws/docker/library/{replay.RELAY_IMAGE}" if mirror else replay.RELAY_IMAGE
+                        try:
+                            memory["relay_id"] = trial.docker("image", "inspect", "--format", "{{.Id}}", relay_source)
+                        except replay.RuntimeFailure:
+                            trial.docker("pull", relay_source, timeout=180)
+                            memory["relay_id"] = trial.docker("image", "inspect", "--format", "{{.Id}}", relay_source)
 
                 if not memory.get("candidate_ready") or not candidate.is_file():
                     observations = self.inspect(source, entry)
-                    model = Model() if payload["mode"] == "model" else None
+                    model = Model(self.settings) if payload["mode"] == "model" else None
                     deployer, verifier = DeployAgent(model), AcceptanceAgent(model)
                     if "checks" not in memory:
                         memory["checks"] = verifier.design(entry, observations, payload["requirement"])

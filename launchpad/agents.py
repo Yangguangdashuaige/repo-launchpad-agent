@@ -1,6 +1,7 @@
 """Independent planner and verifier. Neither operates the runtime directly."""
 import json
 import os
+import urllib.error
 import urllib.request
 from urllib.parse import urlsplit
 
@@ -13,14 +14,20 @@ class NoRedirect(urllib.request.HTTPRedirectHandler):
 
 
 class Model:
-    def __init__(self):
-        self.url = os.environ.get("LAUNCHPAD_MODEL_URL", "")
-        self.name = os.environ.get("LAUNCHPAD_MODEL", "")
-        self.key = os.environ.get("LAUNCHPAD_MODEL_KEY", "")
-        parts = urlsplit(self.url)
-        require(self.name and (parts.scheme == "https" and parts.hostname or
-                parts.scheme == "http" and parts.hostname in {"localhost", "127.0.0.1", "::1"}),
-                "Set LAUNCHPAD_MODEL_URL (full chat-completions URL) and LAUNCHPAD_MODEL")
+    def __init__(self, settings=None):
+        values = os.environ if settings is None else settings
+        self.url = values.get("LAUNCHPAD_MODEL_URL", "")
+        self.name = values.get("LAUNCHPAD_MODEL", "")
+        self.key = values.get("LAUNCHPAD_MODEL_KEY", "")
+        try:
+            parts = urlsplit(self.url)
+            valid = (not parts.username and not parts.password and not parts.fragment and
+                     (parts.scheme == "https" and parts.hostname or
+                      parts.scheme == "http" and parts.hostname in {"localhost", "127.0.0.1", "::1"}))
+            _ = parts.port
+        except ValueError:
+            valid = False
+        require(self.name and valid, "请在 .env 填写完整的模型接口地址 LAUNCHPAD_MODEL_URL 和模型名 LAUNCHPAD_MODEL。")
 
     def ask(self, role, objective, context):
         data = json.dumps({"model": self.name, "messages": [
@@ -38,6 +45,8 @@ class Model:
                     raise ValueError("Oversized model response")
                 outer = json.loads(raw)
             return json.loads(outer["choices"][0]["message"]["content"])
+        except urllib.error.HTTPError as error:
+            raise LaunchError(f"模型服务返回 HTTP {error.code}，请检查 .env 中的接口、模型名和密钥。") from None
         except (OSError, ValueError, TypeError, KeyError, IndexError) as error:
             raise LaunchError(f"Model call failed ({type(error).__name__}); check configuration or use policy mode") from None
 

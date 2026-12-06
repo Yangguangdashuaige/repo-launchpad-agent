@@ -3,6 +3,7 @@ import argparse
 import hashlib
 import http.client
 import json
+import os
 import re
 import subprocess
 import tempfile
@@ -58,7 +59,8 @@ class RuntimeFailure(Exception):
 def command(args, *, timeout=90, cancel=lambda: None, cwd=None):
     try:
         with tempfile.TemporaryFile() as output:
-            with subprocess.Popen(args, stdout=output, stderr=subprocess.STDOUT, cwd=cwd, stdin=subprocess.DEVNULL) as proc:
+            with subprocess.Popen(args, stdout=output, stderr=subprocess.STDOUT, cwd=cwd, stdin=subprocess.DEVNULL,
+                                  creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0) as proc:
                 limit = time.monotonic() + timeout
                 try:
                     while proc.poll() is None:

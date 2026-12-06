@@ -13,5 +13,8 @@ dependencies = []
 [project.scripts]
 launchpad = "launchpad.cli:main"
 
+[project.gui-scripts]
+launchpad-window = "launchpad.gui:main"
+
 [tool.setuptools.package-data]
 launchpad = ["catalog.json"]

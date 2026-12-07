@@ -3,6 +3,7 @@ import json
 import os
 import queue
 import shutil
+import sqlite3
 import subprocess
 import sys
 import threading
@@ -11,16 +12,18 @@ import tkinter as tk
 import uuid
 import webbrowser
 import zipfile
+from contextlib import nullcontext
 from pathlib import Path
 from tkinter import filedialog, messagebox, ttk
 
 from .agents import Model
 from .dependencies import activate_local, graph_available
 from .engine import Engine
-from .replay import Sandbox, reproduce
+from .replay import Sandbox, manifest_from, reproduce
 from .settings import ensure_env, load_env
 from .spec import LaunchError, catalog, repo_url, require
 from .store import Store
+from .telemetry import observe, trace_job, trace_label
 
 
 PROJECT_DIR = Path(__file__).resolve().parent.parent
@@ -36,7 +39,7 @@ STAGES = {
 }
 
 
-def compose_payload(entries, repository, mode, requirement, ttl, settings):
+def compose_payload(entries, repository, mode, requirement, ttl, settings, label=""):
     url = repo_url(repository.strip())
     require(url in entries, "仓库未在受信目录中，请从下拉框选择项目。")
     require(mode in MODES.values(), "请选择运行模式。")
@@ -46,9 +49,12 @@ def compose_payload(entries, repository, mode, requirement, ttl, settings):
         raise LaunchError("预览保留时间请填写整数秒。") from None
     require(10 <= seconds <= 86400, "预览保留时间应在 10 到 86400 秒之间。")
     require(len(requirement) <= 1500, "验收要求最多 1500 字。")
+    label = label.strip()
+    require(not label or trace_label(label) == label, "实验标签仅支持字母、数字、点、下划线和短横线，最多 40 字符。")
     if mode == "model":
         Model(settings)  # Validate .env before starting a potentially long build.
-    return {"entry": entries[url], "mode": mode, "requirement": requirement if mode == "model" else "", "ttl": seconds}
+    return {"entry": entries[url], "mode": mode, "requirement": requirement if mode == "model" else "", "ttl": seconds,
+            "trace_label": label}
 
 
 def open_local(path):
@@ -70,6 +76,7 @@ class LaunchpadWindow:
         self.repository = tk.StringVar(value=next(iter(self.entries)))
         self.mode = tk.StringVar(value=next(iter(MODES)))
         self.ttl = tk.StringVar(value="900")
+        self.trace_label = tk.StringVar()
         self.pause = tk.BooleanVar(value=False)
         self.history = tk.StringVar()
         self.status = tk.StringVar(value="就绪")
@@ -94,6 +101,7 @@ class LaunchpadWindow:
         ttk.Label(top, text="仓库试跑与交付", font=("Microsoft YaHei UI", 17, "bold")).pack(side="left")
         ttk.Button(top, text="编辑 .env", command=self.edit_env).pack(side="right")
         ttk.Button(top, text="刷新配置", command=lambda: self.refresh_config(choose=True)).pack(side="right", padx=6)
+        ttk.Button(top, text="Trace 与效果总结", command=self.open_trace).pack(side="right")
 
         inputs = ttk.LabelFrame(panel, text="新建试跑", padding=(12, 8))
         inputs.grid(row=1, column=0, sticky="ew")
@@ -116,6 +124,8 @@ class LaunchpadWindow:
         ttk.Label(options, text="预览保留（秒）").pack(side="left")
         ttk.Entry(options, textvariable=self.ttl, width=8).pack(side="left", padx=(6, 10))
         ttk.Checkbutton(options, text="构建后暂停", variable=self.pause).pack(side="left")
+        ttk.Label(options, text="实验标签（选填）").pack(side="left", padx=(10, 3))
+        ttk.Entry(options, textvariable=self.trace_label, width=11).pack(side="left")
         self.start_btn = ttk.Button(options, text="开始试跑", command=self.start)
         self.start_btn.pack(side="right")
 
@@ -136,7 +146,8 @@ class LaunchpadWindow:
         self.stop_btn = ttk.Button(commands, text="关闭预览", command=self.stop)
         self.save_btn = ttk.Button(commands, text="另存 ZIP", command=self.save_bundle)
         self.replay_btn = ttk.Button(commands, text="重放 ZIP", command=self.replay_bundle)
-        for button in (self.resume_btn, self.cancel_btn, self.preview_btn, self.stop_btn, self.save_btn, self.replay_btn):
+        self.trace_btn = ttk.Button(commands, text="当前 Trace", command=lambda: self.open_trace(self.selected))
+        for button in (self.resume_btn, self.cancel_btn, self.preview_btn, self.stop_btn, self.save_btn, self.replay_btn, self.trace_btn):
             button.pack(side="left", padx=(0, 6))
         ttk.Label(panel, textvariable=self.artifact_status, wraplength=710).grid(row=4, column=0, sticky="w", pady=(0, 6))
 
@@ -148,6 +159,13 @@ class LaunchpadWindow:
         scroll.pack(side="right", fill="y")
         self.log.pack(side="left", fill="both", expand=True)
         ttk.Label(panel, textvariable=self.status, wraplength=720).grid(row=6, column=0, sticky="w", pady=(7, 0))
+
+    def open_trace(self, job=None):
+        from .trace_ui import TraceWindow
+        try:
+            TraceWindow(self.root, self.store.root, tuple(self.entries), job)
+        except (OSError, sqlite3.Error) as error:
+            self.status.set(f"无法打开本地 Trace（{type(error).__name__}）。")
 
     def mode_changed(self):
         self.requirement.configure(state="normal" if MODES[self.mode.get()] == "model" else "disabled")
@@ -219,7 +237,8 @@ class LaunchpadWindow:
         for widget, active in ((self.start_btn, idle), (self.resume_btn, idle and stage not in {None, "delivered", "expired"}),
                                (self.cancel_btn, bool(self.running_job)), (self.stop_btn, idle and stage == "delivered"),
                                (self.preview_btn, stage == "delivered"),
-                               (self.save_btn, idle and job and job["checkpoint"].get("bundle")), (self.replay_btn, idle)):
+                               (self.save_btn, idle and job and job["checkpoint"].get("bundle")), (self.replay_btn, idle),
+                               (self.trace_btn, bool(job))):
             widget.state(["!disabled"] if active else ["disabled"])
 
     def perform(self, label, action, identity=None):
@@ -276,7 +295,7 @@ class LaunchpadWindow:
         try:
             settings = load_env(self.env)
             payload = compose_payload(self.entries, self.repository.get(), MODES[self.mode.get()],
-                                      self.requirement.get("1.0", "end-1c").strip(), self.ttl.get(), settings)
+                                      self.requirement.get("1.0", "end-1c").strip(), self.ttl.get(), settings, self.trace_label.get())
             identity = self.store.create(payload)
             self.refresh_history()
             self.select(identity)
@@ -331,18 +350,27 @@ class LaunchpadWindow:
         if path:
             self.perform("重放 ZIP", lambda: self.verify_bundle(path))
 
-    @staticmethod
-    def verify_bundle(path):
+    def verify_bundle(self, path):
         sandbox = Sandbox(f"launchpad-replay-{uuid.uuid4().hex[:12]}")
         try:
-            manifest, _, results = reproduce(Path(path), sandbox)
-            evidence = json.dumps(results, ensure_ascii=False, indent=2)
-            require(all(item["passed"] for item in results), "ZIP 未通过复验\n" + evidence)
-            return f"重放验收通过 · {manifest['repo']}\n{evidence}"
+            with zipfile.ZipFile(path) as archive:
+                origin = manifest_from(archive).get("launchpad_job")
+            job = None
+            if isinstance(origin, str):
+                try:
+                    job = self.store.read(origin)
+                except LaunchError:  # An exported bundle can be opened on another machine.
+                    pass
+            with trace_job(self.store.root, job, "bundle.manual_replay") if job else nullcontext():
+                try:
+                    manifest, _, results = reproduce(Path(path), sandbox)
+                    evidence = json.dumps(results, ensure_ascii=False, indent=2)
+                    require(all(item["passed"] for item in results), "ZIP 未通过复验\n" + evidence)
+                    return f"重放验收通过 · {manifest['repo']}\n{evidence}"
+                finally:
+                    sandbox.down()
         except zipfile.BadZipFile:
             raise LaunchError("所选文件不是有效的交付 ZIP。") from None
-        finally:
-            sandbox.down()
 
     def reclaim(self, close=False):
         try:

@@ -9,11 +9,13 @@ from langgraph.checkpoint.serde.jsonplus import JsonPlusSerializer
 from langgraph.checkpoint.sqlite import SqliteSaver
 from langgraph.graph import END, START, StateGraph
 from langgraph.types import RetryPolicy
+from langsmith import tracing_context
 
 from . import replay
 from .agents import AcceptanceAgent, DeployAgent, DiagnosisAgent, ResearchAgent, TransientModelError
 from .evidence import collect
 from .spec import require
+from .telemetry import current, observe
 
 
 MAX_REWORK = 2
@@ -29,6 +31,7 @@ class TrialState(TypedDict, total=False):
     diagnosis: dict
     route: str
     failure: str
+    failure_code: str
     attempt: int
     passed: bool
     deploy_repairs: int
@@ -74,6 +77,9 @@ class TrialFlow:
                        and all(items[index]["method"] == "GET" for index in changed)
                        and all(index in changed or item.get("passed") is True for index, item in enumerate(prior)))
         self.record("trial", attempt=attempt, reused_preview=partial, check_indices=changed if partial else list(range(len(items))))
+        active = current()
+        if active:
+            active.add(attempt=attempt, reused_preview=partial)
         try:
             if not partial:
                 self.port = None
@@ -89,7 +95,8 @@ class TrialFlow:
             self.port = None
             detail = str(error)[-1_000:]
             self.record("rejected", attempt=attempt, evidence={"error": detail})
-            return {"route": "terminal", "attempt": attempt, "passed": False, "failure": "沙箱启动失败：" + detail}
+            return {"route": "terminal", "attempt": attempt, "passed": False, "failure": "沙箱启动失败：" + detail,
+                    "failure_code": "sandbox_start"}
 
         if results and all(item["passed"] for item in results) and len(results) == len(items):
             self.record("trial_passed", checks=results)
@@ -105,17 +112,20 @@ class TrialFlow:
         else:
             route = "diagnose"
         return {"route": route, "passed": False, "attempt": attempt, "trial_results": results, "evidence": evidence,
-                "changed_checks": [], "failure": "验收失败，详见 HTTP 实测记录。"}
+                "changed_checks": [], "failure": "验收失败，详见 HTTP 实测记录。",
+                "failure_code": "unreachable" if unavailable else "assertion_mismatch"}
 
     def diagnose(self, state):
         self.stop()
         if not self.model:
-            return {"route": "terminal", "failure": "服务有 HTTP 响应，但未通过预设验收，已保留失败证据。"}
+            return {"route": "terminal", "failure": "服务有 HTTP 响应，但未通过预设验收，已保留失败证据。",
+                    "failure_code": "assertion_mismatch"}
         diagnosis = DiagnosisAgent(self.model).classify(state, len(self.entry["checks"]), self.requirement)
         self.record("diagnosed", **diagnosis)
         route = diagnosis["route"]
         if route not in {"acceptance", "deployment"}:
-            return {"route": "terminal", "diagnosis": diagnosis, "failure": "验收未通过：" + diagnosis["reason"]}
+            return {"route": "terminal", "diagnosis": diagnosis, "failure": "验收未通过：" + diagnosis["reason"],
+                    "failure_code": "diagnosis_" + route}
         return {"route": route, "diagnosis": diagnosis}
 
     @staticmethod
@@ -125,7 +135,7 @@ class TrialFlow:
     def repair_deploy(self, state):
         self.stop()
         if not self.can_repair(state, "deploy_repairs"):
-            return {"route": "terminal", "failure": "部署返工次数已用完，已保留失败证据。"}
+            return {"route": "terminal", "failure": "部署返工次数已用完，已保留失败证据。", "failure_code": "deploy_repair_limit"}
         old = state["deployment"]
         revised = self.deployer.propose(self.entry, state["observations"], old, state["evidence"])
         require((revised["port"], revised["env"]) != (old["port"], old["env"]), "部署 Agent 未给出不同的受信配置。")
@@ -135,7 +145,7 @@ class TrialFlow:
     def repair_checks(self, state):
         self.stop()
         if not self.can_repair(state, "check_repairs"):
-            return {"route": "terminal", "failure": "验收返工次数已用完，已保留失败证据。"}
+            return {"route": "terminal", "failure": "验收返工次数已用完，已保留失败证据。", "failure_code": "check_repair_limit"}
         diagnosis = state["diagnosis"]
         changed = diagnosis["check_indices"]
         revised = self.verifier.revise(state["checks"], changed, state["observations"], self.requirement, diagnosis)
@@ -144,11 +154,26 @@ class TrialFlow:
 
     def compile(self, checkpointer):
         graph = StateGraph(TrialState)
+        parent = current()  # Explicitly carry the workflow span into graph scheduler threads.
+
+        def traced(name, node):
+            def call(state):
+                with observe("graph." + name, parent=parent) as span:
+                    update = node(state)
+                    span.add(route=update.get("route"))
+                    if name == "verify_app":
+                        items = update.get("trial_results", [])
+                        span.add(checks=len(items), passed_checks=sum(item.get("passed") is True for item in items))
+                    if update.get("route") == "terminal" or name == "verify_app" and not update.get("passed"):
+                        span.result("error", reason_code=update.get("failure_code"))
+                    return update
+            return call
+
         for name, node in (("research", self.research), ("plan_deploy", self.plan_deploy),
                            ("design_checks", self.design_checks), ("diagnose", self.diagnose),
                            ("repair_deploy", self.repair_deploy), ("repair_checks", self.repair_checks)):
-            graph.add_node(name, node, retry_policy=RETRY_MODEL)
-        graph.add_node("verify_app", self.verify_app)
+            graph.add_node(name, traced(name, node), retry_policy=RETRY_MODEL)
+        graph.add_node("verify_app", traced("verify_app", self.verify_app))
         graph.add_edge(START, "research")
         graph.add_edge("research", "plan_deploy")
         graph.add_edge("plan_deploy", "design_checks")
@@ -163,10 +188,13 @@ class TrialFlow:
 
     def run(self, database, thread):
         config = {"configurable": {"thread_id": thread}, "recursion_limit": 24}
-        with SqliteSaver.from_conn_string(str(database)) as saver:
+        with tracing_context(enabled=False), SqliteSaver.from_conn_string(str(database)) as saver:
             saver.serde = JsonPlusSerializer(allowed_msgpack_modules=[])
             graph = self.compile(saver)
             snapshot = graph.get_state(config)
+            active = current()
+            if active:
+                active.add(reused_checkpoint=bool(snapshot.values or snapshot.next))
             if snapshot.values and not snapshot.next:
                 return snapshot.values
             return graph.invoke(None if snapshot.next else {"attempt": 0}, config, durability="sync")

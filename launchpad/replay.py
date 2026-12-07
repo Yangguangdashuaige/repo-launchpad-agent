@@ -12,6 +12,23 @@ import uuid
 import zipfile
 from pathlib import Path
 
+if __package__:
+    from .telemetry import observe
+else:
+    # The generated replay.py also works by itself, with no Launchpad install.
+    from contextlib import contextmanager
+
+    class _StandaloneSpan:
+        def add(self, **attrs):
+            pass
+
+        def result(self, status, **attrs):
+            pass
+
+    @contextmanager
+    def observe(*args, **kwargs):
+        yield _StandaloneSpan()
+
 
 MAX_IMAGE = 512 * 1024 * 1024
 RELAY_IMAGE = "python:3.12-slim"
@@ -57,6 +74,18 @@ class RuntimeFailure(Exception):
 
 
 def command(args, *, timeout=90, cancel=lambda: None, cwd=None):
+    tool = Path(args[0]).stem.lower()
+    if tool == "docker":
+        action = args[1] + ("." + args[2] if args[1] in {"image", "network", "container"} and len(args) > 2 else "")
+    elif tool == "git":
+        action = next((arg for arg in args[1:] if arg in {"init", "fetch", "archive", "rev-parse"}), "other")
+    else:
+        tool, action = "other", "command"
+    with observe("tool." + tool, operation=action, timeout_ms=round(timeout * 1000)) as call:
+        return _run_command(args, timeout, cancel, cwd, call)
+
+
+def _run_command(args, timeout, cancel, cwd, call):
     try:
         with tempfile.TemporaryFile() as output:
             with subprocess.Popen(args, stdout=output, stderr=subprocess.STDOUT, cwd=cwd, stdin=subprocess.DEVNULL,
@@ -66,6 +95,7 @@ def command(args, *, timeout=90, cancel=lambda: None, cwd=None):
                     while proc.poll() is None:
                         cancel()
                         if time.monotonic() >= limit:
+                            call.result("error", reason_code="command_timeout")
                             raise RuntimeFailure(f"{args[0]} {args[1]} exceeded {timeout}s")
                         time.sleep(.12)
                 finally:
@@ -75,14 +105,20 @@ def command(args, *, timeout=90, cancel=lambda: None, cwd=None):
                 output.seek(max(0, output.tell() - 64_000))
                 tail = output.read().decode("utf-8", "replace").strip()
                 if proc.returncode:
+                    missing = re.search(r"no such (?:container|network|image)|\bnot found\b", tail, re.I)
+                    action = call.attrs.get("operation") if hasattr(call, "attrs") else None
+                    call.result("miss" if missing and action in {"rm", "network.rm", "image.inspect"} else "error",
+                                reason_code="not_found" if missing else "command_exit", exit_code=proc.returncode)
                     # Recent BuildKit versions can append long Go stack traces
                     # after the actionable build error. Keep the actual diagnostic.
                     key = [line.strip() for line in tail.splitlines() if re.search(
                         r"\b(error|failed|fatal|denied|timeout|unreachable)\b", line, re.I)]
                     diagnostic = "\n".join(dict.fromkeys(key[-12:]))[-2_200:] if key else tail[-2_200:]
                     raise RuntimeFailure(f"{args[0]} {args[1]} exited {proc.returncode}\n{diagnostic}")
+                call.add(exit_code=0)
                 return tail[-12_000:]
     except FileNotFoundError:
+        call.result("error", reason_code="tool_missing")
         raise RuntimeFailure(f"Executable not found: {args[0]}") from None
 
 
@@ -176,16 +212,28 @@ def request(port, item):
 def verify(port, check_list, cancel=lambda: None, startup_timeout=16):
     # Wait for transport readiness without duplicating a POST as a retry.
     limit = time.monotonic() + startup_timeout
-    while True:
-        cancel()
-        ready = request(port, {"method": "GET", "path": "/", "status": 200})
-        if ready["status"] is not None or time.monotonic() >= limit:
-            break
-        time.sleep(.4)
+    with observe("http.readiness") as probe:
+        probes = 0
+        while True:
+            cancel()
+            probes += 1
+            ready = request(port, {"method": "GET", "path": "/", "status": 200})
+            if ready["status"] is not None or time.monotonic() >= limit:
+                break
+            time.sleep(.4)
+        probe.add(startup_probes=probes, http_status=ready["status"])
+        if ready["status"] is None:
+            probe.result("error", reason_code="unreachable")
     results = []
     for check in check_list:
         cancel()
-        results.append(request(port, check))
+        with observe("http.check", method=check["method"], expected_status=check["status"]) as item:
+            result = request(port, check)
+            item.add(http_status=result["status"])
+            if not result["passed"]:
+                item.result("error", reason_code="unreachable" if result["status"] is None else "assertion_mismatch",
+                            error_type=result.get("error"))
+            results.append(result)
     return results
 
 

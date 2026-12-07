@@ -6,11 +6,13 @@ import shutil
 import stat
 import time
 import zipfile
+from contextlib import ExitStack
 from pathlib import Path, PurePosixPath, PureWindowsPath
 
 from . import replay
 from .agents import Model
 from .spec import Cancelled, LaunchError, require
+from .telemetry import observe, trace_job
 
 
 def remove_managed(root, child):
@@ -64,12 +66,13 @@ class Engine:
         self.emit(identity, stage, detail)
 
     def run(self, identity, *, resume=False, pause_after_build=False):
-        with self.store.lease(identity):
+        with self.store.lease(identity), ExitStack() as scopes:
             job = self.store.read(identity)
             if job["stage"] in {"delivered", "expired"} or not resume and job["stage"] != "queued":
                 return job
             if resume:
                 self.store.cancellation(identity, False)
+            trace = scopes.enter_context(trace_job(self.store.root, job, resumed=resume))
             memory = job["checkpoint"]
             worker = self.store.work(identity)
             payload, entry = job["payload"], job["payload"]["entry"]
@@ -92,12 +95,16 @@ class Engine:
                 source = worker / "source"
                 if not memory.get("source_ready") or not source.is_dir():
                     self.record(identity, "checkout", memory, commit=entry["commit"])
-                    self.checkout(entry, worker, stop)
+                    with observe("source.checkout"):
+                        self.checkout(entry, worker, stop)
                     memory["source_ready"] = True
                     self.record(identity, "source_ready", memory)
+                else:
+                    trace.add(checkout_reused=True)
                 if memory.get("image_id"):
                     try:
                         trial.docker("image", "inspect", memory["image_id"])
+                        trace.add(reused_image=True)
                         self.record(identity, "image_reused", memory, image=memory["image_id"])
                     except replay.RuntimeFailure:
                         for key in ("image_id", "candidate_ready", "trial_passed", "trial_results"):
@@ -111,14 +118,16 @@ class Engine:
                     if mirror:
                         for base in entry.get("official_bases", []):
                             mirror_args.extend(("--build-context", f"{base}=docker-image://public.ecr.aws/docker/library/{base}"))
-                    trial.docker("build", "--progress", "plain", "--network", entry.get("build_network", "none"),
-                                 "--label", "io.repo-launchpad=managed", "--tag", image_tag,
-                                 *mirror_args, "--file", str(dockerfile), str(context), timeout=600)
+                    with observe("sandbox.build"):
+                        trial.docker("build", "--progress", "plain", "--network", entry.get("build_network", "none"),
+                                     "--label", "io.repo-launchpad=managed", "--tag", image_tag,
+                                     *mirror_args, "--file", str(dockerfile), str(context), timeout=600)
                     memory["image_id"] = trial.docker("image", "inspect", "--format", "{{.Id}}", image_tag)
                     require(memory["image_id"].startswith("sha256:"), "Docker did not return a pinned image ID")
                     self.record(identity, "built", memory, image=memory["image_id"])
                 if pause_after_build:
                     self.record(identity, "paused", memory, reason="User requested checkpoint after build")
+                    trace.result("paused", phase="built")
                     return self.store.read(identity)
 
                 if not memory.get("relay_id") or not memory.get("candidate_ready"):
@@ -138,10 +147,17 @@ class Engine:
                             from .workflow import TrialFlow
                         except ImportError as error:
                             raise LaunchError("缺少 LangGraph 运行依赖，请从 Launchpad.vbs 启动完成首次安装。") from error
-                        model = Model(self.settings) if payload["mode"] == "model" else None
+                        model = None
+                        if payload["mode"] == "model":
+                            with observe("model.configure"):
+                                model = Model(self.settings)
+                            trace.add(model=model.name)
                         flow = TrialFlow(entry, source, payload["requirement"], model, trial, memory["image_id"], memory["relay_id"],
                                          stop, lambda stage, **detail: self.record(identity, stage, memory, **detail))
-                        result = flow.run(self.store.root / "graph.sqlite3", f"{identity}:v1:{memory['image_id']}")
+                        with observe("agent.workflow") as workflow:
+                            result = flow.run(self.store.root / "graph.sqlite3", f"{identity}:v1:{memory['image_id']}")
+                            if not result.get("passed"):
+                                workflow.result("error", route=result.get("route"), reason_code=result.get("failure_code", "trial_failed"))
                         for key in ("deployment", "checks", "attempt", "trial_results", "deploy_repairs", "check_repairs"):
                             if key in result:
                                 memory[key] = result[key]
@@ -149,7 +165,8 @@ class Engine:
                         memory["trial_passed"] = True
                         self.record(identity, "workflow_passed", memory)
                     self.record(identity, "packaging", memory)
-                    self.pack(entry, trial, worker, candidate, memory, stop)
+                    with observe("bundle.pack"):
+                        self.pack(entry, trial, worker, candidate, memory, stop)
                     memory["candidate_ready"] = True
                     self.record(identity, "candidate_ready", memory)
 
@@ -157,8 +174,12 @@ class Engine:
                 # smoke test uses the zip's own image and manifest, not source files.
                 trial.down()
                 self.record(identity, "clean_room", memory)
-                manifest, port, results = replay.reproduce(candidate, clean)
-                require(all(item["passed"] for item in results), f"Clean-room replay failed: {json.dumps(results)[:1500]}")
+                with observe("bundle.clean_room") as verification:
+                    manifest, port, results = replay.reproduce(candidate, clean)
+                    verification.add(checks=len(results), passed_checks=sum(item["passed"] for item in results))
+                    if not results or not all(item["passed"] for item in results):
+                        verification.result("error", reason_code="clean_room_rejected")
+                        raise LaunchError(f"Clean-room replay failed: {json.dumps(results)[:1500]}")
                 report = {"repository": manifest["repo"], "commit": manifest["commit"], "image": manifest["image_id"],
                           "mode": payload["mode"], "attempts": memory["attempt"], "trial": memory["trial_results"],
                           "rework": {"deployment": memory.get("deploy_repairs", 0), "checks": memory.get("check_repairs", 0)},
@@ -166,20 +187,26 @@ class Engine:
                 stop()
                 # Publish atomically. Keep the candidate for resume if a process
                 # dies between file publication and the SQLite state transaction.
-                publication = worker / "delivery.partial"
-                with candidate.open("rb") as source_zip, publication.open("wb") as final_zip:
-                    while chunk := source_zip.read(1024 * 1024):
-                        stop()
-                        final_zip.write(chunk)
-                with zipfile.ZipFile(publication, "a", compression=zipfile.ZIP_DEFLATED) as bundle:
-                    bundle.writestr("report.json", json.dumps(report, indent=2))
-                stop()
-                publication.replace(delivered)
+                with observe("bundle.publish") as publication_trace:
+                    publication = worker / "delivery.partial"
+                    with candidate.open("rb") as source_zip, publication.open("wb") as final_zip:
+                        while chunk := source_zip.read(1024 * 1024):
+                            stop()
+                            final_zip.write(chunk)
+                    with zipfile.ZipFile(publication, "a", compression=zipfile.ZIP_DEFLATED) as bundle:
+                        bundle.writestr("report.json", json.dumps(report, indent=2))
+                    stop()
+                    publication.replace(delivered)
+                    publication_trace.add(bytes=delivered.stat().st_size)
                 memory.update(preview=f"http://127.0.0.1:{port}/", bundle=str(delivered), report=report)
                 self.record(identity, "delivered", memory, expires=time.time() + payload["ttl"],
                             preview=memory["preview"], bundle=memory["bundle"], resumed=resume or old_attempt > 0)
+                trace.result("ok", outcome="delivered", repair_deployment=memory.get("deploy_repairs", 0),
+                             repair_checks=memory.get("check_repairs", 0), attempt=memory["attempt"])
             except (LaunchError, replay.RuntimeFailure, OSError, ValueError, KeyError, zipfile.BadZipFile, KeyboardInterrupt) as error:
                 stage = "cancelled" if isinstance(error, Cancelled) else "paused" if isinstance(error, KeyboardInterrupt) else "failed"
+                trace.result("error" if stage == "failed" else stage, outcome=stage,
+                             phase=self.store.read(identity)["stage"], error_type=type(error).__name__)
                 self.record(identity, stage, memory, error=str(error)[-2_500:] or "Interrupted")
                 for sandbox in (trial, clean):
                     try:
@@ -224,7 +251,7 @@ class Engine:
                     digest.update(chunk)
             manifest = {"schema": 1, "repo": entry["url"], "commit": entry["commit"], "image_id": memory["image_id"],
                         "relay_id": memory["relay_id"], "image_sha256": digest.hexdigest(),
-                        "deployment": memory["deployment"], "checks": memory["checks"]}
+                        "deployment": memory["deployment"], "checks": memory["checks"], "launchpad_job": worker.name}
             with zipfile.ZipFile(partial, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=1) as bundle:
                 bundle.write(img_tar, "image.tar")
                 bundle.write(Path(replay.__file__), "replay.py")
@@ -244,11 +271,12 @@ class Engine:
             job = self.store.read(identity)
             if job["stage"] != "delivered" or not force and job["expires"] > time.time():
                 return False
-            replay.Sandbox(f"launchpad-{identity}-clean").down()
-            worker = self.store.work(identity)
-            for path in (worker / "source", worker / "candidate.zip"):
-                remove_managed(worker, path)
-            memory = job["checkpoint"]
-            memory.pop("preview", None)
-            self.record(identity, "expired", memory, bundle=memory["bundle"])
+            with trace_job(self.store.root, job, "preview.reclaim", trigger="manual" if force else "ttl"):
+                replay.Sandbox(f"launchpad-{identity}-clean").down()
+                worker = self.store.work(identity)
+                for path in (worker / "source", worker / "candidate.zip"):
+                    remove_managed(worker, path)
+                memory = job["checkpoint"]
+                memory.pop("preview", None)
+                self.record(identity, "expired", memory, bundle=memory["bundle"])
             return True

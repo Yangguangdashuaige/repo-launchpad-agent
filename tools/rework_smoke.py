@@ -13,6 +13,8 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 from launchpad.engine import Engine
 from launchpad.spec import catalog
 from launchpad.store import Store
+from launchpad.telemetry import TraceDB
+from launchpad.trace_report import export_report, summarize
 
 
 class LocalModel(BaseHTTPRequestHandler):
@@ -42,7 +44,8 @@ class LocalModel(BaseHTTPRequestHandler):
             response = {"route": "acceptance", "reason": "Pinned source documents a different query parameter.",
                         "evidence": [found], "check_indices": [2]}
         type(self).calls.append(event)
-        data = json.dumps({"choices": [{"message": {"content": json.dumps(response)}}]}).encode()
+        data = json.dumps({"choices": [{"message": {"content": json.dumps(response)}}],
+                           "usage": {"prompt_tokens": 11, "completion_tokens": 7, "total_tokens": 18}}).encode()
         self.send_response(200)
         self.send_header("Content-Length", str(len(data)))
         self.end_headers()
@@ -61,12 +64,20 @@ def run(directory):
     try:
         for objective in ("", "Verify the documented status override returns HTTP 418"):
             LocalModel.calls.clear()
-            identity = store.create({"entry": entry, "mode": "model", "requirement": objective, "ttl": 120})
+            identity = store.create({"entry": entry, "mode": "model", "requirement": objective, "ttl": 120,
+                                     "trace_label": "scripted-rework-demo"})
             try:
                 job = engine.run(identity)
                 events = store.events(identity)
                 assert job["stage"] == "delivered", events[-3:]
                 report = job["checkpoint"]["report"]
+                snapshot = TraceDB(store.root).snapshot(job_id=identity)
+                spans = {record["id"]: record for record in snapshot["spans"]}
+                calls = [record for record in spans.values() if record["name"] == "model.chat"]
+                assert len(calls) == len(LocalModel.calls) and all(record["attrs"]["input_tokens"] == 11 for record in calls)
+                assert all(spans[record["parent"]]["name"].startswith("graph.") for record in calls)
+                assert any(record["name"] == "http.check" for record in spans.values())
+                assert summarize(snapshot)["overall"]["delivered"] == 1
                 if not objective:
                     assert LocalModel.calls == ["research", "deploy"], LocalModel.calls
                     assert len(report["trial"]) == len(entry["checks"]), report
@@ -82,6 +93,9 @@ def run(directory):
             finally:
                 if store.read(identity)["stage"] == "delivered":
                     engine.expire(identity, force=True)
+        report_path = store.root / "trace-report.zip"
+        export_report(report_path, TraceDB(store.root).snapshot(label="scripted-rework-demo"))
+        print(f"Exported scripted-model + real-Docker trace report: {report_path}", flush=True)
     finally:
         server.shutdown()
         server.server_close()

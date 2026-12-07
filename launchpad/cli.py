@@ -10,6 +10,8 @@ from .engine import Engine
 from .replay import RuntimeFailure
 from .spec import LaunchError, catalog, repo_url, require
 from .store import Store
+from .telemetry import TraceDB, trace_label
+from .trace_report import export_report, summarize
 
 
 def status(job):
@@ -41,6 +43,7 @@ def parser():
     launch.add_argument("--mode", choices=("policy", "model"), default="policy")
     launch.add_argument("--require", default="", help="Extra natural-language HTTP acceptance requirements in model mode")
     launch.add_argument("--ttl", type=int, default=900, help="Preview retention in seconds (automatic while worker runs)")
+    launch.add_argument("--trace-label", default="", help="Optional experiment label")
     choice = launch.add_mutually_exclusive_group()
     choice.add_argument("--enqueue", action="store_true", help="Queue work for the worker process")
     choice.add_argument("--pause-after-build", action="store_true", help="Stop at a durable build checkpoint")
@@ -50,6 +53,12 @@ def parser():
     commands.add_parser("gc", help="Reclaim expired previews and temporary files")
     worker = commands.add_parser("worker", help="Run queued jobs and periodically reclaim expired previews")
     worker.add_argument("--once", action="store_true")
+    trace = commands.add_parser("trace", help="Summarize local traces or export an evaluation ZIP")
+    trace.add_argument("--job")
+    trace.add_argument("--mode", choices=("policy", "model"))
+    trace.add_argument("--repo")
+    trace.add_argument("--label")
+    trace.add_argument("--export", type=Path)
     return cli
 
 
@@ -61,6 +70,11 @@ def main(argv=None):
             return 0
         store = Store(args.state_dir)
         engine = Engine(store, trace)
+        if args.command == "trace":
+            snapshot = TraceDB(store.root).snapshot(job_id=args.job, mode=args.mode,
+                                                    repo=repo_url(args.repo) if args.repo else None, label=args.label)
+            output(export_report(args.export, snapshot) if args.export else summarize(snapshot))
+            return 0
         if args.command == "launch":
             url = repo_url(args.repository)
             entries = catalog(args.catalog)
@@ -68,7 +82,9 @@ def main(argv=None):
             require(10 <= args.ttl <= 86400, "TTL must be between 10 and 86400 seconds")
             require(len(args.require) <= 1500 and (not args.require or args.mode == "model"),
                     "Free-text acceptance requires --mode model and at most 1500 characters")
-            identity = store.create({"entry": entries[url], "requirement": args.require, "mode": args.mode, "ttl": args.ttl})
+            require(not args.trace_label or trace_label(args.trace_label) == args.trace_label, "Invalid experiment label")
+            identity = store.create({"entry": entries[url], "requirement": args.require, "mode": args.mode,
+                                     "ttl": args.ttl, "trace_label": args.trace_label})
             trace(identity, "queued", {})
             job = store.read(identity) if args.enqueue else engine.run(identity, pause_after_build=args.pause_after_build)
             output(status(job))

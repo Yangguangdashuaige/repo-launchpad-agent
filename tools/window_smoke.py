@@ -13,6 +13,7 @@ from urllib.parse import urlsplit
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from launchpad.gui import LaunchpadWindow
+from launchpad.trace_ui import TraceWindow
 
 
 def settle(root, app):
@@ -66,6 +67,15 @@ def smoke(project, state):
         assert "重放验收通过" in app.log.get("1.0", "end"), app.log.get("1.0", "end")
         stages = [event["stage"] for event in app.store.events(identity)]
         assert stages.count("building") == 1 and "image_reused" in stages
+        view = TraceWindow(root, app.store.root, tuple(app.entries), identity)
+        try:
+            assert len(view.tree.get_children()) == 4  # Two run segments, reclaim and manual replay.
+            target = project / "trace-export.zip"
+            with patch("launchpad.trace_ui.filedialog.asksaveasfilename", return_value=str(target)):
+                view.export(single=True)
+            assert target.is_file()
+        finally:
+            view.window.destroy()
         print(f"Window smoke passed for {identity}: pause, resume, preview, save, stop, replay.")
     finally:
         if app.selected and app.store.read(app.selected)["stage"] == "delivered" and not app.busy:

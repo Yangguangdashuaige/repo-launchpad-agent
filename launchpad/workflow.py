@@ -1,0 +1,172 @@
+"""Checkpointed trial graph. Docker and all side effects stay in runtime tools."""
+from typing import TypedDict
+
+from .dependencies import activate_local
+
+activate_local()
+
+from langgraph.checkpoint.serde.jsonplus import JsonPlusSerializer
+from langgraph.checkpoint.sqlite import SqliteSaver
+from langgraph.graph import END, START, StateGraph
+from langgraph.types import RetryPolicy
+
+from . import replay
+from .agents import AcceptanceAgent, DeployAgent, DiagnosisAgent, ResearchAgent, TransientModelError
+from .evidence import collect
+from .spec import require
+
+
+MAX_REWORK = 2
+RETRY_MODEL = RetryPolicy(max_attempts=2, initial_interval=0.5, retry_on=TransientModelError)
+
+
+class TrialState(TypedDict, total=False):
+    observations: dict
+    deployment: dict
+    checks: list[dict]
+    trial_results: list[dict]
+    evidence: dict
+    diagnosis: dict
+    route: str
+    failure: str
+    attempt: int
+    passed: bool
+    deploy_repairs: int
+    check_repairs: int
+    changed_checks: list[int]
+
+
+class TrialFlow:
+    def __init__(self, entry, source, requirement, model, sandbox, image_id, relay_id, stop, record):
+        self.entry, self.source, self.requirement = entry, source, requirement
+        self.model, self.sandbox, self.image_id, self.relay_id = model, sandbox, image_id, relay_id
+        self.stop, self.record = stop, record
+        self.deployer, self.verifier = DeployAgent(model), AcceptanceAgent(model)
+        self.port = None  # External handles are deliberately not serialized.
+
+    def research(self, state):
+        self.stop()
+        source = collect(self.source, self.entry, self.requirement)
+        findings = ResearchAgent(self.model).collect(source, self.requirement)
+        self.record("researched", sources=list(source), findings=findings)
+        return {"observations": {"source": source, "findings": findings}}
+
+    def plan_deploy(self, state):
+        self.stop()
+        deployment = self.deployer.propose(self.entry, state["observations"])
+        self.record("deployment_plan", deployment=deployment)
+        return {"deployment": deployment}
+
+    def design_checks(self, state):
+        self.stop()
+        items = self.verifier.design(self.entry, state["observations"], self.requirement)
+        self.record("acceptance_plan", mode="model" if self.model else "policy",
+                    source="user_and_catalog" if self.requirement else "catalog", checks=items)
+        return {"checks": items}
+
+    def verify_app(self, state):
+        self.stop()
+        attempt = state.get("attempt", 0) + 1
+        items = state["checks"]
+        changed = state.get("changed_checks", [])
+        prior = state.get("trial_results", [])
+        partial = bool(changed and self.port and len(prior) == len(items)
+                       and all(items[index]["method"] == "GET" for index in changed)
+                       and all(index in changed or item.get("passed") is True for index, item in enumerate(prior)))
+        self.record("trial", attempt=attempt, reused_preview=partial, check_indices=changed if partial else list(range(len(items))))
+        try:
+            if not partial:
+                self.port = None
+                self.port = self.sandbox.up(self.image_id, state["deployment"], self.relay_id)
+                results = replay.verify(self.port, items, self.stop)
+            else:
+                results = list(prior)
+                rerun = replay.verify(self.port, [items[i] for i in changed], self.stop)
+                require(len(rerun) == len(changed), "验收工具返回的复验结果不完整。")
+                for i, observation in zip(changed, rerun, strict=True):
+                    results[i] = observation
+        except replay.RuntimeFailure as error:
+            self.port = None
+            detail = str(error)[-1_000:]
+            self.record("rejected", attempt=attempt, evidence={"error": detail})
+            return {"route": "terminal", "attempt": attempt, "passed": False, "failure": "沙箱启动失败：" + detail}
+
+        if results and all(item["passed"] for item in results) and len(results) == len(items):
+            self.record("trial_passed", checks=results)
+            return {"route": "passed", "passed": True, "attempt": attempt, "trial_results": results, "changed_checks": []}
+
+        evidence = {"checks": results, "logs": self.sandbox.logs()}
+        self.record("rejected", attempt=attempt, evidence=evidence)
+        unavailable = results and all(item.get("status") is None for item in results)
+        if unavailable:
+            route = "deployment"
+        elif len(results) != len(items):
+            route = "terminal"
+        else:
+            route = "diagnose"
+        return {"route": route, "passed": False, "attempt": attempt, "trial_results": results, "evidence": evidence,
+                "changed_checks": [], "failure": "验收失败，详见 HTTP 实测记录。"}
+
+    def diagnose(self, state):
+        self.stop()
+        if not self.model:
+            return {"route": "terminal", "failure": "服务有 HTTP 响应，但未通过预设验收，已保留失败证据。"}
+        diagnosis = DiagnosisAgent(self.model).classify(state, len(self.entry["checks"]), self.requirement)
+        self.record("diagnosed", **diagnosis)
+        route = diagnosis["route"]
+        if route not in {"acceptance", "deployment"}:
+            return {"route": "terminal", "diagnosis": diagnosis, "failure": "验收未通过：" + diagnosis["reason"]}
+        return {"route": route, "diagnosis": diagnosis}
+
+    @staticmethod
+    def can_repair(state, key):
+        return not state.get(key, 0) and state.get("deploy_repairs", 0) + state.get("check_repairs", 0) < MAX_REWORK
+
+    def repair_deploy(self, state):
+        self.stop()
+        if not self.can_repair(state, "deploy_repairs"):
+            return {"route": "terminal", "failure": "部署返工次数已用完，已保留失败证据。"}
+        old = state["deployment"]
+        revised = self.deployer.propose(self.entry, state["observations"], old, state["evidence"])
+        require((revised["port"], revised["env"]) != (old["port"], old["env"]), "部署 Agent 未给出不同的受信配置。")
+        self.record("revised", reason="deployment", deployment=revised)
+        return {"route": "verify", "deployment": revised, "deploy_repairs": 1, "changed_checks": []}
+
+    def repair_checks(self, state):
+        self.stop()
+        if not self.can_repair(state, "check_repairs"):
+            return {"route": "terminal", "failure": "验收返工次数已用完，已保留失败证据。"}
+        diagnosis = state["diagnosis"]
+        changed = diagnosis["check_indices"]
+        revised = self.verifier.revise(state["checks"], changed, state["observations"], self.requirement, diagnosis)
+        self.record("checks_revised", check_indices=changed, checks=[revised[i] for i in changed])
+        return {"route": "verify", "checks": revised, "check_repairs": 1, "changed_checks": changed}
+
+    def compile(self, checkpointer):
+        graph = StateGraph(TrialState)
+        for name, node in (("research", self.research), ("plan_deploy", self.plan_deploy),
+                           ("design_checks", self.design_checks), ("diagnose", self.diagnose),
+                           ("repair_deploy", self.repair_deploy), ("repair_checks", self.repair_checks)):
+            graph.add_node(name, node, retry_policy=RETRY_MODEL)
+        graph.add_node("verify_app", self.verify_app)
+        graph.add_edge(START, "research")
+        graph.add_edge("research", "plan_deploy")
+        graph.add_edge("plan_deploy", "design_checks")
+        graph.add_edge("design_checks", "verify_app")
+        graph.add_conditional_edges("verify_app", lambda state: state["route"],
+                                    {"passed": END, "terminal": END, "diagnose": "diagnose", "deployment": "repair_deploy"})
+        graph.add_conditional_edges("diagnose", lambda state: state["route"],
+                                    {"terminal": END, "acceptance": "repair_checks", "deployment": "repair_deploy"})
+        for node in ("repair_deploy", "repair_checks"):
+            graph.add_conditional_edges(node, lambda state: state["route"], {"verify": "verify_app", "terminal": END})
+        return graph.compile(checkpointer=checkpointer)
+
+    def run(self, database, thread):
+        config = {"configurable": {"thread_id": thread}, "recursion_limit": 24}
+        with SqliteSaver.from_conn_string(str(database)) as saver:
+            saver.serde = JsonPlusSerializer(allowed_msgpack_modules=[])
+            graph = self.compile(saver)
+            snapshot = graph.get_state(config)
+            if snapshot.values and not snapshot.next:
+                return snapshot.values
+            return graph.invoke(None if snapshot.next else {"attempt": 0}, config, durability="sync")

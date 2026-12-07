@@ -51,7 +51,8 @@ class ModelHandler(BaseHTTPRequestHandler):
         payload = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
         role = payload["messages"][0]["content"]
         type(self).calls.append((self.path, role))
-        result = {"port": 8080, "env": {}} if "deployment agent" in role else {"checks": []}
+        result = ({"port": 8080, "env": {}} if "deployment agent" in role
+                  else {"checks": [{"method": "GET", "path": "/health", "status": 200}]})
         response = json.dumps({"choices": [{"message": {"content": json.dumps(result)}}]}).encode()
         self.send_response(200)
         self.send_header("Content-Type", "application/json")
@@ -100,6 +101,7 @@ class TestSpec(unittest.TestCase):
                 model = Model()
                 self.assertEqual(DeployAgent(model).propose(entry(), {})["port"], 8080)
                 self.assertEqual(AcceptanceAgent(model).design(entry(), {}, ""), entry()["checks"])
+                self.assertEqual(AcceptanceAgent(model).design(entry(), {}, "Check /health")[-1]["path"], "/health")
             self.assertEqual([c[0] for c in ModelHandler.calls], ["/chat", "/chat"])
             self.assertIn("deployment agent", ModelHandler.calls[0][1])
             self.assertIn("acceptance agent", ModelHandler.calls[1][1])
@@ -199,7 +201,8 @@ class TestLifecycle(unittest.TestCase):
             with zipfile.ZipFile(path, "w") as zf:
                 zf.writestr("manifest.json", "test fixture")
 
-        failed, passed = [{"passed": False, "status": None}], [{"passed": True, "status": 200}]
+        failed, passed = ([{"passed": False, "status": None}] * len(entry()["checks"]),
+                          [{"passed": True, "status": 200}] * len(entry()["checks"]))
         manifest = {"repo": entry()["url"], "commit": entry()["commit"], "image_id": "sha256:" + "a" * 64}
         engine = Engine(self.store)
         with patch.object(replay.Sandbox, "down"), patch.object(replay.Sandbox, "docker", return_value="sha256:" + "b" * 64), \

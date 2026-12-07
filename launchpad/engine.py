@@ -9,7 +9,7 @@ import zipfile
 from pathlib import Path, PurePosixPath, PureWindowsPath
 
 from . import replay
-from .agents import AcceptanceAgent, DeployAgent, Model
+from .agents import Model
 from .spec import Cancelled, LaunchError, require
 
 
@@ -133,37 +133,21 @@ class Engine:
                             memory["relay_id"] = trial.docker("image", "inspect", "--format", "{{.Id}}", relay_source)
 
                 if not memory.get("candidate_ready") or not candidate.is_file():
-                    observations = self.inspect(source, entry)
-                    model = Model(self.settings) if payload["mode"] == "model" else None
-                    deployer, verifier = DeployAgent(model), AcceptanceAgent(model)
-                    if "checks" not in memory:
-                        memory["checks"] = verifier.design(entry, observations, payload["requirement"])
-                        self.record(identity, "acceptance_plan", memory, mode=payload["mode"], checks=memory["checks"])
-                    if "deployment" not in memory:
-                        memory["deployment"] = deployer.propose(entry, observations)
-                        memory["attempt"] = 1
-                        self.record(identity, "deployment_plan", memory, deployment=memory["deployment"])
                     if not memory.get("trial_passed"):
-                        while True:
-                            stop()
-                            self.record(identity, "trial", memory, attempt=memory["attempt"])
-                            try:
-                                port = trial.up(memory["image_id"], memory["deployment"], memory["relay_id"])
-                                results = replay.verify(port, memory["checks"], stop)
-                            except replay.RuntimeFailure as error:
-                                results = [{"passed": False, "error": str(error)[-800:]}]
-                            if all(result["passed"] for result in results):
-                                memory.update(trial_passed=True, trial_results=results)
-                                self.record(identity, "trial_passed", memory, checks=results)
-                                break
-                            evidence = {"checks": results, "logs": trial.logs()}
-                            self.record(identity, "rejected", memory, evidence=evidence, attempt=memory["attempt"])
-                            require(memory["attempt"] < 2, "Acceptance failed after bounded revision; see the evidence in events")
-                            revised = deployer.propose(entry, observations, memory["deployment"], evidence)
-                            require((revised["port"], revised["env"]) != (memory["deployment"]["port"], memory["deployment"]["env"]),
-                                    "Deployment agent did not produce a different approved configuration")
-                            memory.update(deployment=revised, attempt=2)
-                            self.record(identity, "revised", memory, deployment=revised)
+                        try:
+                            from .workflow import TrialFlow
+                        except ImportError as error:
+                            raise LaunchError("缺少 LangGraph 运行依赖，请从 Launchpad.vbs 启动完成首次安装。") from error
+                        model = Model(self.settings) if payload["mode"] == "model" else None
+                        flow = TrialFlow(entry, source, payload["requirement"], model, trial, memory["image_id"], memory["relay_id"],
+                                         stop, lambda stage, **detail: self.record(identity, stage, memory, **detail))
+                        result = flow.run(self.store.root / "graph.sqlite3", f"{identity}:v1:{memory['image_id']}")
+                        for key in ("deployment", "checks", "attempt", "trial_results", "deploy_repairs", "check_repairs"):
+                            if key in result:
+                                memory[key] = result[key]
+                        require(result.get("passed"), result.get("failure", "试跑流程未完成验收。"))
+                        memory["trial_passed"] = True
+                        self.record(identity, "workflow_passed", memory)
                     self.record(identity, "packaging", memory)
                     self.pack(entry, trial, worker, candidate, memory, stop)
                     memory["candidate_ready"] = True
@@ -177,6 +161,7 @@ class Engine:
                 require(all(item["passed"] for item in results), f"Clean-room replay failed: {json.dumps(results)[:1500]}")
                 report = {"repository": manifest["repo"], "commit": manifest["commit"], "image": manifest["image_id"],
                           "mode": payload["mode"], "attempts": memory["attempt"], "trial": memory["trial_results"],
+                          "rework": {"deployment": memory.get("deploy_repairs", 0), "checks": memory.get("check_repairs", 0)},
                           "clean_room": results, "checked_at": time.time()}
                 stop()
                 # Publish atomically. Keep the candidate for resume if a process
@@ -223,18 +208,6 @@ class Engine:
         finally:
             for path in (git_dir, snap, stage):
                 remove_managed(worker, path)
-
-    @staticmethod
-    def inspect(source, entry):
-        context = source / entry.get("context", ".")
-        paths = [source / "README.md", context / "README.md", context / entry.get("dockerfile", "Dockerfile"),
-                 context / "package.json", context / "pyproject.toml", context / "src" / "index.js"]
-        docs = {}
-        for path in dict.fromkeys(paths):
-            if path.is_file():
-                with path.open("rb") as f:
-                    docs[path.relative_to(source).as_posix()] = f.read(6_000).decode("utf-8", "replace")
-        return docs
 
     @staticmethod
     def pack(entry, sandbox, worker, candidate, memory, stop):

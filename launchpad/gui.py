@@ -4,6 +4,7 @@ import os
 import queue
 import shutil
 import subprocess
+import sys
 import threading
 import time
 import tkinter as tk
@@ -14,6 +15,7 @@ from pathlib import Path
 from tkinter import filedialog, messagebox, ttk
 
 from .agents import Model
+from .dependencies import activate_local, graph_available
 from .engine import Engine
 from .replay import Sandbox, reproduce
 from .settings import ensure_env, load_env
@@ -22,13 +24,15 @@ from .store import Store
 
 
 PROJECT_DIR = Path(__file__).resolve().parent.parent
-MODES = {"规则模式（无需模型）": "policy", "模型模式（双 Agent）": "model"}
+MODES = {"规则模式（无需模型）": "policy", "模型模式（多 Agent）": "model"}
 STAGES = {
     "queued": "已排队", "checkout": "获取仓库", "source_ready": "源码已就绪", "building": "构建镜像",
     "built": "构建完成", "paused": "已暂停", "image_reused": "复用已有镜像", "acceptance_plan": "制定验收项",
     "deployment_plan": "生成部署方案", "trial": "试跑与验收", "trial_passed": "试跑通过", "rejected": "验收未通过",
     "revised": "已调整部署方案", "packaging": "生成交付包", "candidate_ready": "交付包待复验",
     "clean_room": "新沙箱复验", "delivered": "已交付", "expired": "预览已回收", "cancelled": "已取消", "failed": "失败",
+    "researched": "项目证据已提取", "diagnosed": "已诊断失败原因", "checks_revised": "已修正验收检查",
+    "workflow_passed": "工作流验收完成",
 }
 
 
@@ -371,6 +375,8 @@ class LaunchpadWindow:
 
 
 def main():
+    if not graph_available() and not first_run_dependencies():
+        return 1
     root = tk.Tk()
     try:
         LaunchpadWindow(root)
@@ -381,3 +387,49 @@ def main():
         return 1
     root.mainloop()
     return 0
+
+
+def first_run_dependencies():
+    root = tk.Tk()
+    root.title("Repo Launchpad · 首次启动")
+    root.resizable(False, False)
+    panel = ttk.Frame(root, padding=20)
+    panel.pack(fill="both", expand=True)
+    ttk.Label(panel, text="正在安装项目本地的 LangGraph 运行依赖。").pack(anchor="w")
+    status = tk.StringVar(value="需要联网，仅首次启动时安装。")
+    ttk.Label(panel, textvariable=status).pack(anchor="w", pady=8)
+    bar = ttk.Progressbar(panel, mode="indeterminate", length=300)
+    bar.pack(fill="x")
+    bar.start(20)
+    root.protocol("WM_DELETE_WINDOW", lambda: None)
+    answer = queue.SimpleQueue()
+    ready = False
+
+    def install():
+        try:
+            target = activate_local()
+            target.mkdir(parents=True, exist_ok=True)
+            result = subprocess.run([sys.executable, "-m", "pip", "install", "--disable-pip-version-check", "--no-input",
+                                     "--timeout", "15", "--retries", "2", "--upgrade",
+                                     "--target", str(target), "-r", str(PROJECT_DIR / "requirements.txt")],
+                                    stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                                    timeout=240, creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0)
+            answer.put(result.returncode == 0)
+        except (OSError, subprocess.TimeoutExpired):
+            answer.put(False)
+
+    def poll():
+        nonlocal ready
+        if answer.empty():
+            root.after(150, poll)
+            return
+        bar.stop()
+        ready = answer.get() and graph_available()
+        if not ready:
+            messagebox.showerror("运行依赖未安装", "请确认能访问 Python 包源且 Python 带有 pip，再重新双击窗口入口。", parent=root)
+        root.destroy()
+
+    threading.Thread(target=install, daemon=True).start()
+    root.after(150, poll)
+    root.mainloop()
+    return ready

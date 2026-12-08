@@ -152,7 +152,7 @@ def from_public(entry, observed, model, stop):
             "dependency_file": observed.get("package", "")}
 
 
-def from_runtime(entry, source, results, *, failed_phase=""):
+def from_runtime(entry, source, results, *, failed_phase="", waiting=False):
     facts = entry.get("showcase", {})
     readme = source / "README.md"
     blocks = []
@@ -162,7 +162,11 @@ def from_runtime(entry, source, results, *, failed_phase=""):
     expected = facts.get("functional", [])
     observed = {(r.get("method"), r.get("path"), r.get("status")) for r in results if r.get("passed") is True}
     functional = expected and all(tuple(case) in observed for case in expected)
-    if failed_phase:
+    if waiting:
+        kind, actions = "documentation", []
+        steps = ["回到 Launchpad，按下方提示补齐条件，然后点击「补齐后继续」。"]
+        limits = ["这是阶段性验收报告，不代表运行交付。已通过的步骤会保留。"]
+    elif failed_phase:
         kind, actions = "documentation", []
         steps = ["查看下方固定版本的 README 与目录证据。回到 Launchpad 的任务记录查看失败细节。"]
         limits = [f"本次原生运行未通过（阶段 {failed_phase}）。交付不包含可用的运行服务。"]
@@ -213,6 +217,7 @@ def render(data, runtime=None):
     entry = data.get("entry_path")
     source_link = f'<p><a href="{esc(source_url(entry))}" target="_blank" rel="noopener noreferrer">查看固定版本的 {esc(entry)}</a></p>' if entry else ""
     files = ("<details><summary>仓库根目录</summary>" + items(data["files"]) + "</details>") if data["files"] else ""
+    acceptance = render_acceptance(data.get("acceptance"), source_url)
     return f"""<!doctype html><html lang="zh-CN"><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; frame-src 'self'; base-uri 'none'; form-action 'none'">
@@ -221,7 +226,42 @@ def render(data, runtime=None):
 <p>{project}</p><a href="{url}/tree/{sha}" target="_blank" rel="noopener noreferrer">GitHub · <code>{sha[:12]}</code></a></header>
 <section><h2>你可以怎么试</h2>{items(data['steps'])}{actions}</section>
 <section><h2>实际验收与范围</h2>{'<ul>' + checks + '</ul>' if checks else '<p>没有运行时功能验收记录。</p>'}{items(data['limits'])}</section>
-<section><h2>仓库证据</h2>{source_link}{blocks or '<p>没有取得可展示的 README 摘录。</p>'}{files}</section></main></html>"""
+{acceptance}<section><h2>仓库证据</h2>{source_link}{blocks or '<p>没有取得可展示的 README 摘录。</p>'}{files}</section></main></html>"""
+
+
+def render_acceptance(data, source_url):
+    if not isinstance(data, dict):
+        return ""
+    states = {"passed": "通过", "failed": "不通过", "unknown": "无有效计划", "blocked": "等待补充",
+              "incomplete": "部分覆盖", "not_run": "未运行", "unsupported": "暂不支持"}
+    source = data.get("plan") or {}
+    results = {r["id"]: r for r in data.get("results", [])}
+    chunks = [f"<section><h2>Agent 核心验收 · {esc(states.get(data['status'], '未知'))}</h2>"]
+    if data.get("plan_error"):
+        chunks.append("<p>" + esc(data["plan_error"]) + "</p>")
+    for item in source.get("scenarios", []):
+        chunks.append(f"<h3>{esc(item['title'])}</h3><p>{esc(item['goal'])}</p>")
+        ref, _, lines = item["source"].rpartition(":")
+        line = lines.split("-", 1)[0]
+        link = source_url(ref, int(line)) if ref and line.isdecimal() and len(line) <= 6 else ""
+        reference = (f'<a href="{esc(link)}" target="_blank" rel="noopener noreferrer">{esc(item["source"])}</a>'
+                     if link else esc(item["source"]))
+        chunks.append(f"<p>{reference} · {esc(item['quote'])}</p><ul>")
+        for step in item["steps"]:
+            result = results.get(step["id"], {})
+            status = states.get(result.get("status"), "未运行")
+            observed = result.get("actual") or {}
+            assertion = observed.get("assertions")
+            proof = f" <code>{esc(json.dumps(assertion, ensure_ascii=False))}</code>" if assertion else ""
+            criterion = f"<br>判据 {esc(step['criterion'])}" if step.get("criterion") else ""
+            chunks.append(f"<li>计划 {esc(step['expect'])}{criterion}<br><strong>{esc(status)}</strong> · {esc(result.get('detail', ''))}{proof}</li>")
+        chunks.append("</ul>")
+    if data.get("missing"):
+        chunks.append("<h3>补充后可继续</h3><ul>")
+        chunks.extend(f"<li>{esc(item['instruction'])}</li>" for item in data["missing"])
+        chunks.append("</ul>")
+    chunks.append("</section>")
+    return "".join(chunks)
 
 
 def write(path, data, runtime=None):
@@ -235,6 +275,8 @@ def archive_showcase(archive, data):
     require(len(payload) <= MAX_ARTIFACT, "展示数据超过交付上限。")
     archive.writestr("showcase.json", payload)
     archive.writestr("preview.html", render(data))
+    if "acceptance" in data:
+        archive.writestr("acceptance.json", json.dumps(data["acceptance"], ensure_ascii=False, indent=2))
 
 
 def read_archive(archive):

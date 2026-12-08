@@ -40,6 +40,9 @@ STAGES = {
     "workflow_passed": "工作流验收完成",
     "release_asset": "核验官方发布包",
     "showcase_building": "生成项目展示", "showcase_ready": "展示已交付 · 未启动服务",
+    "core_planning": "Agent 正在发现核心流程", "core_planned": "核心验收计划已保存",
+    "core_running": "执行核心验收", "core_reviewed": "核心验收已复核", "waiting_input": "等待补充条件",
+    "core_environment": "补齐验收环境",
 }
 
 
@@ -54,10 +57,8 @@ def compose_payload(entries, repository, mode, requirement, ttl, settings, label
     require(len(requirement) <= 1500, "验收要求最多 1500 字。")
     label = label.strip()
     require(not label or trace_label(label) == label, "实验标签仅支持字母、数字、点、下划线和短横线，最多 40 字符。")
-    if mode == "model" and url in entries:
-        Model(settings)  # Validate .env before starting a potentially long build.
     return {"entry": entry_for(entries, url), "mode": mode, "requirement": requirement if mode == "model" else "", "ttl": seconds,
-            "trace_label": label}
+            "trace_label": label, "core_acceptance": mode == "model"}
 
 
 def open_local(path):
@@ -226,9 +227,16 @@ class LaunchpadWindow:
             self.append(f"{stamp}  {title}" + ("\n" + json.dumps(event["detail"], ensure_ascii=False, indent=2) if event["detail"] else ""))
             self.last_event = event["seq"]
         checkpoint = job["checkpoint"]
-        if checkpoint.get("showcase"):
+        if job["stage"] == "waiting_input":
+            conditions = checkpoint.get("missing", [])
+            artifact = "等待补充条件 · " + " ".join(item["instruction"] for item in conditions)
+        elif checkpoint.get("showcase"):
             kind = KINDS.get(checkpoint.get("preview_kind"), "效果展示")
             suffix = "本机服务可用" if job["stage"] == "delivered" else "可离线查看，也可另存 ZIP"
+            if checkpoint.get("core_status") == "passed":
+                suffix += " · 核心验收通过"
+            elif checkpoint.get("core_status") in {"failed", "incomplete", "unknown"}:
+                suffix += " · 核心验收未完全通过"
             artifact = f"{kind}    ·    {suffix}"
         elif job["stage"] == "delivered":
             artifact = f"预览 {checkpoint['preview']}    ·    ZIP 可另存"
@@ -242,8 +250,9 @@ class LaunchpadWindow:
     def buttons(self, job=None):
         stage = job["stage"] if job else None
         idle = not self.busy and not self.closing
+        self.resume_btn.configure(text="补齐后继续" if stage == "waiting_input" else "恢复任务")
         for widget, active in ((self.start_btn, idle), (self.resume_btn, idle and stage not in {None, "delivered", "expired", "showcase_ready"}),
-                               (self.cancel_btn, bool(self.running_job)), (self.stop_btn, idle and stage == "delivered"),
+                               (self.cancel_btn, bool(self.running_job) or idle and stage == "waiting_input"), (self.stop_btn, idle and stage == "delivered"),
                                (self.preview_btn, bool(job and (job["checkpoint"].get("showcase") or stage == "delivered"))),
                                (self.save_btn, idle and job and job["checkpoint"].get("bundle")), (self.replay_btn, idle),
                                (self.trace_btn, bool(job))):
@@ -317,7 +326,7 @@ class LaunchpadWindow:
         try:
             settings = load_env(self.env)
             payload = self.store.read(identity)["payload"]
-            if payload["mode"] == "model" and payload["entry"].get("intake") != "public":
+            if payload["mode"] == "model" and not payload.get("core_acceptance") and payload["entry"].get("intake") != "public":
                 Model(settings)
             self.perform("恢复任务", lambda: Engine(self.store, settings=settings).run(identity, resume=True), identity)
         except (LaunchError, OSError, ValueError) as error:
@@ -327,6 +336,9 @@ class LaunchpadWindow:
         if self.running_job:
             self.store.cancellation(self.running_job, True)
             self.status.set(f"已请求取消任务 {self.running_job}，正在等待安全停止…")
+        elif self.selected and self.store.read(self.selected)["stage"] == "waiting_input":
+            Engine(self.store).abandon_pending(self.selected)
+            self.render_job(self.store.read(self.selected))
 
     def preview(self):
         job = self.store.read(self.selected)

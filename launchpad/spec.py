@@ -87,6 +87,9 @@ def catalog(path=None):
                 and all(isinstance(v, str) and len(v) <= 160 and "\n" not in v and "\x00" not in v for v in vals)
                 for key, vals in options.items()), "Invalid catalog environment options")
         entry = {**entry, "url": url, "env_options": options}
+        transitions = entry.get("acceptance_transitions", [])
+        require(transitions == [] or url == "https://github.com/traefik/whoami" and transitions == ["/health"],
+                "Unexpected mutable HTTP acceptance endpoint")
         if "release" in entry:
             artifact = entry["release"]
             require(isinstance(artifact, dict) and set(artifact) == {"tag", "asset", "sha256", "web"}

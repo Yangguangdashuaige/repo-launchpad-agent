@@ -9,8 +9,9 @@ import zipfile
 from contextlib import ExitStack
 from pathlib import Path, PurePosixPath, PureWindowsPath
 
-from . import release, replay, showcase
+from . import core_acceptance, release, replay, showcase
 from .agents import Model
+from .evidence import capabilities
 from .public_preview import PublicRepository
 from .spec import Cancelled, LaunchError, require
 from .telemetry import observe, trace_job
@@ -90,12 +91,15 @@ class Engine:
             candidate, delivered = worker / "candidate.zip", worker / "delivery.zip"
             old_attempt = int(memory.get("attempt", 0))
             public = entry.get("intake") == "public"
+            autonomous = bool(payload.get("core_acceptance")) and payload["mode"] == "model" and not public
+            settings = values
+            source = worker / "source"
+            previous_conditions = {item["code"] for item in memory.pop("missing", [])}
             try:
                 stop()
                 if public:
                     self.run_public(identity, worker, payload, memory, stop, trace)
                     return self.store.read(identity)
-                source = worker / "source"
                 if not memory.get("source_ready") or not source.is_dir():
                     self.record(identity, "checkout", memory, commit=entry["commit"])
                     with observe("source.checkout"):
@@ -104,6 +108,33 @@ class Engine:
                     self.record(identity, "source_ready", memory)
                 else:
                     trace.add(checkout_reused=True)
+                if autonomous:
+                    try:
+                        trial.docker("version", "--format", "{{.Server.Version}}", timeout=10)
+                    except replay.RuntimeFailure:
+                        raise core_acceptance.MissingInputs("docker_available") from None
+                    if not memory.get("trial_passed") or "core_plan" not in memory:
+                        try:
+                            model = Model(self.settings)
+                        except LaunchError:
+                            raise core_acceptance.MissingInputs("model_configuration") from None
+                    if "core_plan" not in memory and not pause_after_build:
+                        self.record(identity, "core_planning", memory)
+                        try:
+                            memory["core_plan"] = core_acceptance.design(
+                                model, capabilities(source, payload["requirement"]), payload["requirement"],
+                                entry.get("acceptance_transitions", []) if not payload["requirement"].strip() else ())
+                        except core_acceptance.PlanError as error:
+                            memory["core_plan"] = None
+                            memory["core_status"] = "unknown"
+                            memory["core_plan_error"] = str(error)
+                        except LaunchError:
+                            raise core_acceptance.MissingInputs("model_connection") from None
+                        self.record(identity, "core_planned", memory, plan=memory["core_plan"],
+                                    error=memory.get("core_plan_error"))
+                    elif memory.get("core_plan"):
+                        trace.add(reused_checkpoint=True)
+                flow = None
                 # Source evidence should remain available even if Docker is not installed.
                 for sandbox in (trial, clean):
                     sandbox.down()
@@ -113,7 +144,7 @@ class Engine:
                         trace.add(reused_image=True)
                         self.record(identity, "image_reused", memory, image=memory["image_id"])
                     except replay.RuntimeFailure:
-                        for key in ("image_id", "candidate_ready", "trial_passed", "trial_results"):
+                        for key in ("image_id", "candidate_ready", "trial_passed", "trial_results", "core_results", "core_status"):
                             memory.pop(key, None)
                 if not memory.get("image_id"):
                     context = source / entry.get("context", ".")
@@ -179,6 +210,42 @@ class Engine:
                         require(result.get("passed"), result.get("failure", "试跑流程未完成验收。"))
                         memory["trial_passed"] = True
                         self.record(identity, "workflow_passed", memory)
+                    if autonomous and memory.get("core_plan"):
+                        plan = memory["core_plan"]
+                        former = memory.get("core_results", [])
+                        finished = {r["id"] for r in former if r["status"] == "passed"}
+                        if (resume and "orca_git" in previous_conditions and not settings.get("LAUNCHPAD_ORCA_TEST_IMAGE")
+                                and entry.get("runtime_profile") == "orca_web"):
+                            self.record(identity, "core_environment", memory, condition="orca_git")
+                            try:
+                                from .orca_acceptance import prepare_git_image
+                                with observe("core.environment", operation="orca_git"):
+                                    memory["core_git_image"] = prepare_git_image(trial, worker, image_tag, identity)
+                            except (replay.RuntimeFailure, OSError):
+                                raise core_acceptance.MissingInputs("orca_git") from None
+                        if memory.get("core_git_image") and not settings.get("LAUNCHPAD_ORCA_TEST_IMAGE"):
+                            settings = {**settings, "LAUNCHPAD_ORCA_TEST_IMAGE": memory["core_git_image"]}
+                        port = flow.port if flow else None
+                        if (port is None and any(s["operation"] in {"http", "http_transition"} and s["id"] not in finished
+                                                for scenario in plan["scenarios"] for s in scenario["steps"])):
+                            port = trial.up(memory["image_id"], memory["deployment"], memory["relay_id"],
+                                            entry.get("runtime_profile", "standard"))
+                            replay.verify(port, [], stop)
+
+                        def persist(rows):
+                            memory["core_results"] = rows
+                            self.record(identity, "core_running", memory, progress=len(rows))
+
+                        self.record(identity, "core_running", memory, reused_steps=len(finished))
+                        with observe("agent.core_acceptance", reused_steps=len(finished)) as span:
+                            from .workflow import run_core_acceptance
+                            memory["core_results"], memory["core_status"] = run_core_acceptance(
+                                plan, former, port, trial, memory["image_id"], entry, settings, stop, persist)
+                            span.add(outcome=memory["core_status"], passed_checks=sum(r["status"] == "passed" for r in memory["core_results"]))
+                        conditions = [r["condition"] for r in memory["core_results"] if r.get("status") == "blocked" and r.get("condition")]
+                        if conditions:
+                            raise core_acceptance.MissingInputs(*conditions)
+                        self.record(identity, "core_reviewed", memory, outcome=memory["core_status"])
                     self.record(identity, "packaging", memory)
                     with observe("bundle.pack"):
                         self.pack(entry, trial, worker, candidate, memory, stop)
@@ -201,9 +268,12 @@ class Engine:
                           "clean_room": results, "checked_at": time.time()}
                 if "release" in manifest:
                     report["release"] = manifest["release"]
+                if autonomous:
+                    report["acceptance"] = self.core_summary(memory)
                 runtime = f"http://127.0.0.1:{port}/"
                 with observe("showcase.compose") as view:
                     presentation = showcase.from_runtime(entry, source, results)
+                    self.attach_core(presentation, memory)
                     view.add(kind=presentation["kind"])
                 report["preview_kind"] = presentation["kind"]
                 stop()
@@ -222,12 +292,36 @@ class Engine:
                     publication.replace(delivered)
                     showcase.write(worker / "preview.html", presentation, runtime)
                     publication_trace.add(bytes=delivered.stat().st_size)
+                memory.pop("missing", None)
                 memory.update(preview=runtime, showcase=str(worker / "preview.html"), preview_kind=presentation["kind"],
                               bundle=str(delivered), report=report)
                 self.record(identity, "delivered", memory, expires=time.time() + payload["ttl"],
                             preview=memory["preview"], bundle=memory["bundle"], resumed=resume or old_attempt > 0)
                 trace.result("ok", outcome="delivered", repair_deployment=memory.get("deploy_repairs", 0),
-                             repair_checks=memory.get("check_repairs", 0), attempt=memory["attempt"], kind=presentation["kind"])
+                             repair_checks=memory.get("check_repairs", 0), attempt=memory["attempt"], kind=presentation["kind"],
+                             core_state=memory.get("core_status"))
+            except core_acceptance.MissingInputs as missing:
+                memory["missing"] = [{"code": code, "instruction": core_acceptance.PRECONDITIONS[code]} for code in missing.codes]
+                memory["core_status"] = "blocked"
+                for sandbox in (trial, clean):
+                    if memory.get("image_id"):
+                        try:
+                            sandbox.down()
+                        except replay.RuntimeFailure:
+                            pass
+                presentation = showcase.from_runtime(entry, source, memory.get("trial_results", []), failed_phase="", waiting=True)
+                self.attach_core(presentation, memory)
+                try:
+                    self.publish_showcase(worker, presentation, memory, stop, filename="acceptance-pending.zip")
+                except Cancelled:
+                    self.record(identity, "cancelled", memory)
+                    trace.result("cancelled", outcome="cancelled")
+                except (LaunchError, OSError, ValueError) as error:
+                    self.record(identity, "waiting_input", memory, conditions=memory["missing"], showcase_error=type(error).__name__)
+                    trace.result("paused", outcome="waiting_input", core_state="blocked", reason_code=missing.codes[0])
+                else:
+                    self.record(identity, "waiting_input", memory, conditions=memory["missing"])
+                    trace.result("paused", outcome="waiting_input", core_state="blocked", reason_code=missing.codes[0])
             except (LaunchError, replay.RuntimeFailure, OSError, ValueError, KeyError, zipfile.BadZipFile, KeyboardInterrupt) as error:
                 stage = "cancelled" if isinstance(error, Cancelled) else "paused" if isinstance(error, KeyboardInterrupt) else "failed"
                 trace.result("error" if stage == "failed" else stage, outcome=stage,
@@ -242,6 +336,7 @@ class Engine:
                 if stage == "failed" and not public and (worker / "source").is_dir():
                     try:
                         presentation = showcase.from_runtime(entry, worker / "source", memory.get("trial_results", []), failed_phase=phase)
+                        self.attach_core(presentation, memory)
                         self.publish_showcase(worker, presentation, memory, stop, filename="documentation.zip")
                     except Cancelled:
                         self.record(identity, "cancelled", memory, error="Cancelled by user")
@@ -252,6 +347,17 @@ class Engine:
                         self.record(identity, stage, memory, preview_kind="documentation", bundle=memory["bundle"])
                         trace.add(kind="documentation")
             return self.store.read(identity)
+
+    @staticmethod
+    def core_summary(memory):
+        return {"plan": memory.get("core_plan"), "results": memory.get("core_results", []),
+                "status": memory.get("core_status", "unknown"), "missing": memory.get("missing", []),
+                "plan_error": memory.get("core_plan_error", "")}
+
+    @classmethod
+    def attach_core(cls, presentation, memory):
+        if "core_plan" in memory or "core_status" in memory:
+            presentation["acceptance"] = cls.core_summary(memory)
 
     def run_public(self, identity, worker, payload, memory, stop, trace):
         entry = payload["entry"]
@@ -280,9 +386,31 @@ class Engine:
             if payload["requirement"]:
                 data["limits"].append("自定义运行验收要求未执行，因为没有启动仓库服务。")
             view.add(kind=data["kind"])
+        if payload.get("core_acceptance") and model and evidence.get("readme"):
+            path, body = evidence["readme"]
+            quotes = {f"{block['path']}:{block['line']}": block["text"] for block in showcase.document_blocks(path, body)}
+            try:
+                memory["core_plan"] = core_acceptance.design(model, quotes, payload["requirement"])
+                memory["core_results"] = core_acceptance.evaluate(
+                    memory["core_plan"], [], None, None, None, entry, {}, stop, lambda _: None)
+                memory["core_status"] = core_acceptance.verdict(memory["core_plan"], memory["core_results"])
+            except LaunchError as error:
+                if isinstance(error, Cancelled):
+                    raise
+                memory["core_plan"], memory["core_status"] = None, "unknown"
+                memory["core_plan_error"] = "未获得可复核的核心验收计划，仍交付真实仓库材料。"
+            self.attach_core(data, memory)
         self.publish_showcase(worker, data, memory, stop)
         self.record(identity, "showcase_ready", memory, preview_kind=data["kind"], bundle=memory["bundle"])
-        trace.result("ok", outcome="showcase_ready", kind=data["kind"])
+        trace.result("ok", outcome="showcase_ready", kind=data["kind"], core_state=memory.get("core_status"))
+
+    def abandon_pending(self, identity):
+        with self.store.lease(identity):
+            job = self.store.read(identity)
+            if job["stage"] != "waiting_input":
+                return False
+            self.record(identity, "cancelled", job["checkpoint"], reason="用户停止等待，保留已有证据。")
+            return True
 
     @staticmethod
     def publish_showcase(worker, data, memory, stop, filename="delivery.zip"):
@@ -308,7 +436,7 @@ class Engine:
         if "release" in entry:
             archive_dir = self.store.root / "release-cache"
             archive_dir.mkdir(exist_ok=True)
-            cache = archive_dir / f"docs-{entry['commit']}.zip"
+            cache = archive_dir / f"docs-v2-{entry['commit']}.zip"
         for path in (git_dir, snap, stage, source):
             remove_managed(worker, path)
         try:

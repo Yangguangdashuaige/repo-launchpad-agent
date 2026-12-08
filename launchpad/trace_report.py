@@ -12,7 +12,9 @@ from statistics import median
 STAGES = {"source.checkout", "source.release", "sandbox.build", "graph.research", "graph.plan_deploy", "graph.design_checks",
           "graph.verify_app", "graph.diagnose", "graph.repair_deploy", "graph.repair_checks",
           "bundle.pack", "bundle.clean_room", "bundle.publish", "source.public_pin", "source.public_evidence",
-          "showcase.compose", "showcase.curation", "showcase.publish", "showcase.web_assets"}
+          "showcase.compose", "showcase.curation", "showcase.publish", "showcase.web_assets",
+          "core.discover", "core.plan", "core.step", "core.environment",
+          "graph.core_execute", "graph.core_review", "agent.core_acceptance"}
 RESOLVED = {"delivered", "failed", "showcase_ready"}
 
 
@@ -69,6 +71,7 @@ def summarize(snapshot):
         if reason:
             failures[reason] += 1
         run = {**trace, "outcome": answer, "preview_kind": tail["attrs"].get("kind", "unknown"),
+               "core_state": tail["attrs"].get("core_state", ""),
                "release": tail["attrs"].get("revision", "unknown"), "failure": reason, "model": model_name,
                "invocations": len(invocations),
                "initial_wait_ms": round(max(0, invocations[0]["start_ns"] - trace["created_ns"]) / 1e6, 1),
@@ -91,6 +94,8 @@ def summarize(snapshot):
         return {"jobs": len(entries), "outcomes": dict(Counter(r["outcome"] for r in entries)),
                 "resolved": len(terminal), "delivered": len(delivered), "first_trial_n": len(tried),
                 "preview_kinds": dict(kinds), "preview_delivered": len(delivered) + kinds["documentation"] + kinds["static_site"],
+                "core_states": dict(Counter(r["core_state"] for r in entries if r["core_state"])),
+                "waiting_input": sum(r["outcome"] == "waiting_input" for r in entries),
                 "first_trial_pass": sum(r["first_trial_pass"] for r in tried), "reworked": len(repaired),
                 "reworked_delivered": sum(r["outcome"] == "delivered" for r in repaired),
                 "image_reuse": sum(r["reused_image"] for r in entries),
@@ -120,6 +125,7 @@ def markdown(summary):
     delays = numbers["time"]
     lines = ["# Repo Launchpad 效果总结", "", f"- 已观测任务 {numbers['jobs']} 个，完成态 {numbers['resolved']} 个。",
              f"- 展示交付率 {percent(numbers['preview_delivered'], numbers['resolved'])}，其中运行交付 {percent(numbers['delivered'], numbers['resolved'])}。",
+             f"- 核心验收通过 {numbers['core_states'].get('passed', 0)}，等待补齐条件 {numbers['waiting_input']}。等待不算失败。",
              f"- 新分级：HTTP 功能 {numbers['preview_kinds'].get('functional_http', 0)}，运行入口 {numbers['preview_kinds'].get('runtime_entry', 0)}，静态页面 {numbers['preview_kinds'].get('static_site', 0)}，文档导览 {numbers['preview_kinds'].get('documentation', 0)}。",
              f"- 首轮验收通过率 {percent(numbers['first_trial_pass'], numbers['first_trial_n'])}。",
              f"- 返工后交付 {percent(numbers['reworked_delivered'], numbers['reworked'])}，已有镜像复用 {numbers['image_reuse']} 个任务。",
@@ -169,7 +175,7 @@ def csv_data(rows, fields):
 
 def export_report(path, snapshot):
     report = summarize(snapshot)
-    job_fields = ("job_id", "trace_id", "repo", "revision", "mode", "model", "workload", "label", "release", "outcome", "preview_kind", "failure",
+    job_fields = ("job_id", "trace_id", "repo", "revision", "mode", "model", "workload", "label", "release", "outcome", "preview_kind", "core_state", "failure",
                   "invocations", "initial_wait_ms", "active_ms", "incomplete_timing", "trials", "first_trial_pass", "repair_checks", "repair_deployment",
                   "reused_image", "model_calls", "usage_calls")
     span_fields = ("id", "trace_id", "run_id", "parent", "name", "start_ns", "end_ns", "elapsed_ms", "status", "attrs")

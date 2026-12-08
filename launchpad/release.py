@@ -14,7 +14,8 @@ from .telemetry import observe
 
 ORCA_ASSET = "orca-server-linux-x64.tar.gz"
 ORCA_DOCS = ("README.md", "package.json", "docs/development.md",
-             "docs/site/content/docs/remote-servers.mdx", "docs/site/content/docs/cli/reference.mdx")
+             "docs/site/content/docs/first-session.mdx", "docs/site/content/docs/remote-servers.mdx",
+             "docs/site/content/docs/cli/reference.mdx")
 MAX_RELEASE = 150 * 1024 * 1024
 MAX_WEB_RELEASE = 240 * 1024 * 1024
 RELEASE_HOSTS = {"github.com", "release-assets.githubusercontent.com", "objects.githubusercontent.com"}

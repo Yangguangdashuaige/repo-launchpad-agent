@@ -51,7 +51,8 @@ class Model:
     def ask(self, role, objective, context):
         agents = (("repository research agent", "research"), ("deployment agent", "deployment"),
                   ("repairing a flawed", "acceptance_repair"), ("acceptance agent", "acceptance"),
-                  ("failure diagnosis agent", "diagnosis"), ("showcase agent", "showcase"))
+                  ("failure diagnosis agent", "diagnosis"), ("showcase agent", "showcase"),
+                  ("core capability discovery agent", "core_discovery"), ("core acceptance planning agent", "core_planning"))
         name = next((name for fragment, name in agents if fragment in role), "unknown")
         with observe("model.chat", role=name, model=self.name) as call:
             return self._ask(role, objective, context, call)

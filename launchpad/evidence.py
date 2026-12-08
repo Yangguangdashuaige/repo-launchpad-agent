@@ -37,3 +37,38 @@ def collect(source, entry, requirement):
             break
         excerpts.setdefault(label, text)
     return excerpts
+
+
+def capabilities(source, requirement):
+    """Use conventional README, quick-start and example paths, independent of the runtime recipe."""
+    if not source.is_dir():
+        return {}
+    priority = ("first-session", "quickstart", "quick-start", "getting-started", "usage", "remote-servers", "readme")
+    selected = []
+    for folder in (source, source / "docs", source / "docs/site/content/docs", source / "examples"):
+        if not folder.is_dir() or not folder.resolve().is_relative_to(source.resolve()):
+            continue
+        for path in sorted(folder.iterdir())[:350]:
+            if (path.suffix.lower() not in {".md", ".mdx", ".rst", ".txt", ".yaml", ".json"} or not path.is_file()
+                    or path.is_symlink() or not path.resolve().is_relative_to(source.resolve())):
+                continue
+            score = next((i for i, word in enumerate(priority) if word in path.stem.lower()), len(priority))
+            if score < len(priority) or path.name.lower() in {"openapi.yaml", "openapi.json"}:
+                selected.append((score, path))
+    evidence = {}
+    for _, path in sorted(selected, key=lambda v: v[0])[:6]:
+        with path.open("rb") as file:
+            lines = file.read(36_000).decode("utf-8", "replace").splitlines()
+        for begin in range(0, min(len(lines), 180), 18):
+            part = lines[begin:begin + 18]
+            text = "\n".join(part)[:1900]
+            if text.strip():
+                key = f"{path.relative_to(source).as_posix()}:{begin + 1}-{begin + len(part)}"
+                evidence[key] = text
+            if len(evidence) >= 22:
+                break
+        if len(evidence) >= 22:
+            break
+    evidence.update({k: v for k, v in collect(source, {"context": "."}, requirement).items()
+                     if len(evidence) < 22 and k not in evidence})
+    return dict(list(evidence.items())[:22])

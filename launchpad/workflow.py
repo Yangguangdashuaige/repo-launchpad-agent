@@ -12,6 +12,7 @@ from langgraph.types import RetryPolicy
 from langsmith import tracing_context
 
 from . import replay
+from .core_acceptance import evaluate as evaluate_core, verdict as core_verdict
 from .agents import AcceptanceAgent, DeployAgent, DiagnosisAgent, ResearchAgent, TransientModelError
 from .evidence import collect
 from .spec import require
@@ -37,6 +38,38 @@ class TrialState(TypedDict, total=False):
     deploy_repairs: int
     check_repairs: int
     changed_checks: list[int]
+
+
+class CoreState(TypedDict, total=False):
+    rows: list[dict]
+    outcome: str
+
+
+def run_core_acceptance(plan, earlier, port, sandbox, image, entry, settings, stop, save):
+    """The job checkpoint owns evidence and waits. A restarted graph gets a fresh runtime."""
+    graph = StateGraph(CoreState)
+    parent = current()
+
+    def execute(state):
+        with observe("graph.core_execute", parent=parent):
+            return {"rows": evaluate_core(plan, earlier, port, sandbox, image, entry, settings, stop, save)}
+
+    def review(state):
+        with observe("graph.core_review", parent=parent) as span:
+            expected = [step["id"] for item in plan["scenarios"] for step in item["steps"]]
+            require([r["id"] for r in state["rows"]] == expected, "核心验收记录不完整，不能判通过。")
+            outcome = core_verdict(plan, state["rows"])
+            span.add(outcome=outcome, checks=len(expected))
+            return {"outcome": outcome}
+
+    graph.add_node("execute", execute)
+    graph.add_node("review", review)
+    graph.add_edge(START, "execute")
+    graph.add_edge("execute", "review")
+    graph.add_edge("review", END)
+    with tracing_context(enabled=False):
+        result = graph.compile().invoke({})
+    return result["rows"], result["outcome"]
 
 
 class TrialFlow:

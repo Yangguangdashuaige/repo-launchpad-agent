@@ -29,6 +29,7 @@
     "build_network": "default",
     "official_bases": ["golang:1-alpine"],
     "ports": [80],
+    "acceptance_transitions": ["/health"],
     "showcase": {
       "description": "返回当前实例和请求信息。可用来确认请求到达了哪个服务实例。",
       "steps": ["打开运行入口查看 Hostname 和请求信息，然后点击健康检查查看服务是否回应。"],

@@ -16,6 +16,7 @@ LAUNCHPAD_OFFICIAL_IMAGES_FROM_ECR=0
 
 MODEL_FIELDS = ("LAUNCHPAD_MODEL_URL", "LAUNCHPAD_MODEL", "LAUNCHPAD_MODEL_KEY")
 MIRROR_FIELD = "LAUNCHPAD_OFFICIAL_IMAGES_FROM_ECR"
+ACCEPTANCE_FIELDS = ("LAUNCHPAD_ORCA_TEST_IMAGE", "LAUNCHPAD_ORCA_TEST_AGENT")
 
 
 def ensure_env(directory):
@@ -40,7 +41,7 @@ def load_env(path):
         if not match:
             raise LaunchError(f".env 第 {idx} 行格式错误，请使用 变量名=值。")
         key, value = match.groups()
-        if key not in (*MODEL_FIELDS, MIRROR_FIELD):
+        if key not in (*MODEL_FIELDS, MIRROR_FIELD, *ACCEPTANCE_FIELDS):
             continue
         if key in values:
             raise LaunchError(f".env 第 {idx} 行重复定义了 {key}。")

@@ -198,7 +198,7 @@ class Sandbox:
         return {"state": state.get("Status"), "exit_code": state.get("ExitCode"), "oom_killed": state.get("OOMKilled") is True}
 
 
-def request(port, item):
+def request(port, item, *, collect_assertions=False):
     conn = http.client.HTTPConnection("127.0.0.1", port, timeout=2)
     try:
         body = json.dumps(item["body"]) if "body" in item else None
@@ -209,14 +209,26 @@ def request(port, item):
         truncated = len(raw) > 128 * 1024
         text = raw[:128 * 1024].decode("utf-8", "replace")
         ok = response.status == item["status"] and ("contains" not in item or item["contains"] in text)
+        observed = {"status": response.status}
+        if "contains" in item:
+            observed["contains"] = item["contains"] in text
+        if "header_contains" in item:
+            observed["headers"] = {key: expected.lower() in response.getheader(key, "").lower()
+                                   for key, expected in item["header_contains"].items()}
+            ok = ok and all(observed["headers"].values())
+        if "bytes_exact" in item:
+            observed["bytes"] = len(raw) if not truncated else None
+            ok = ok and observed["bytes"] == item["bytes_exact"]
         if "json_equals" in item:
             try:
-                ok = ok and not truncated and json.loads(text) == item["json_equals"]
+                observed["json_equals"] = not truncated and json.loads(text) == item["json_equals"]
             except ValueError:
-                ok = False
+                observed["json_equals"] = False
+            ok = ok and observed["json_equals"]
         # Successful response bodies are not persisted. A short failed excerpt helps revision.
         return {"method": item["method"], "path": item["path"], "expected_status": item["status"],
-                "status": response.status, "passed": ok, **({"excerpt": text[:300]} if not ok else {})}
+                "status": response.status, "passed": ok, **({"excerpt": text[:300]} if not ok and not collect_assertions else {}),
+                **({"assertions": observed} if collect_assertions else {})}
     except (OSError, http.client.HTTPException) as error:
         return {"method": item["method"], "path": item["path"], "status": None,
                 "expected_status": item["status"], "passed": False, "error": type(error).__name__}

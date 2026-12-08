@@ -9,7 +9,7 @@ from collections import Counter, defaultdict
 from statistics import median
 
 
-STAGES = {"source.checkout", "sandbox.build", "graph.research", "graph.plan_deploy", "graph.design_checks",
+STAGES = {"source.checkout", "source.release", "sandbox.build", "graph.research", "graph.plan_deploy", "graph.design_checks",
           "graph.verify_app", "graph.diagnose", "graph.repair_deploy", "graph.repair_checks",
           "bundle.pack", "bundle.clean_room", "bundle.publish"}
 RESOLVED = {"delivered", "failed"}

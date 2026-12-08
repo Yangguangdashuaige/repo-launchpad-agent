@@ -9,7 +9,7 @@ import zipfile
 from contextlib import ExitStack
 from pathlib import Path, PurePosixPath, PureWindowsPath
 
-from . import replay
+from . import release, replay
 from .agents import Model
 from .spec import Cancelled, LaunchError, require
 from .telemetry import observe, trace_job
@@ -110,18 +110,27 @@ class Engine:
                         for key in ("image_id", "candidate_ready", "trial_passed", "trial_results"):
                             memory.pop(key, None)
                 if not memory.get("image_id"):
-                    self.record(identity, "building", memory)
                     context = source / entry.get("context", ".")
+                    platform = []
+                    if "release" in entry:
+                        self.record(identity, "release_asset", memory, tag=entry["release"]["tag"], sha256=entry["release"]["sha256"])
+                        context = release.prepare(entry, self.store.root / "release-cache", worker, stop)
+                        platform = ["--platform", "linux/amd64"]
                     dockerfile = context / entry.get("dockerfile", "Dockerfile")
                     require(dockerfile.is_file(), "Pinned project has no catalog Dockerfile")
+                    self.record(identity, "building", memory)
                     mirror_args = []
                     if mirror:
                         for base in entry.get("official_bases", []):
                             mirror_args.extend(("--build-context", f"{base}=docker-image://public.ecr.aws/docker/library/{base}"))
-                    with observe("sandbox.build"):
-                        trial.docker("build", "--progress", "plain", "--network", entry.get("build_network", "none"),
-                                     "--label", "io.repo-launchpad=managed", "--tag", image_tag,
-                                     *mirror_args, "--file", str(dockerfile), str(context), timeout=600)
+                    try:
+                        with observe("sandbox.build"):
+                            trial.docker("build", "--progress", "plain", *platform, "--network", entry.get("build_network", "none"),
+                                         "--label", "io.repo-launchpad=managed", "--tag", image_tag,
+                                         *mirror_args, "--file", str(dockerfile), str(context), timeout=600)
+                    finally:
+                        if "release" in entry:
+                            remove_managed(worker, context)
                     memory["image_id"] = trial.docker("image", "inspect", "--format", "{{.Id}}", image_tag)
                     require(memory["image_id"].startswith("sha256:"), "Docker did not return a pinned image ID")
                     self.record(identity, "built", memory, image=memory["image_id"])
@@ -184,6 +193,8 @@ class Engine:
                           "mode": payload["mode"], "attempts": memory["attempt"], "trial": memory["trial_results"],
                           "rework": {"deployment": memory.get("deploy_repairs", 0), "checks": memory.get("check_repairs", 0)},
                           "clean_room": results, "checked_at": time.time()}
+                if "release" in manifest:
+                    report["release"] = manifest["release"]
                 stop()
                 # Publish atomically. Keep the candidate for resume if a process
                 # dies between file publication and the SQLite state transaction.
@@ -217,23 +228,46 @@ class Engine:
 
     def checkout(self, entry, worker, stop):
         git_dir, snap, stage, source = (worker / name for name in ("fetch.git", "source.zip", "source.partial", "source"))
+        cache = None
+        cached = worker / "source-cache.partial"
+        if "release" in entry:
+            archive_dir = self.store.root / "release-cache"
+            archive_dir.mkdir(exist_ok=True)
+            cache = archive_dir / f"docs-{entry['commit']}.zip"
         for path in (git_dir, snap, stage, source):
             remove_managed(worker, path)
         try:
+            if cache and cache.is_file():
+                stage.mkdir()
+                try:
+                    safe_unpack(cache, stage)
+                except (LaunchError, OSError, zipfile.BadZipFile):
+                    remove_managed(worker, stage)
+                else:
+                    stage.replace(source)
+                    return
             replay.command(["git", "init", "--bare", str(git_dir)], cancel=stop)
             git = ["git", "-C", str(git_dir), "-c", "credential.helper=", "-c", "core.hooksPath=/dev/null",
                    "-c", "protocol.file.allow=never", "-c", "http.followRedirects=false"]
             replay.command([*git, "fetch", "--depth=1", "--no-tags", entry["url"] + ".git", entry["commit"]], timeout=150, cancel=stop)
             actual = replay.command([*git, "rev-parse", "FETCH_HEAD"], cancel=stop)
             require(actual == entry["commit"], "Fetched commit does not match the trusted catalog")
-            replay.command([*git, "archive", "--format=zip", f"--output={snap}", actual], cancel=stop)
+            files = []
+            if "release" in entry:
+                listing = replay.command([*git, "ls-tree", "-r", "--name-only", actual, "--", *release.ORCA_DOCS], cancel=stop)
+                files = [path for path in listing.splitlines() if path in release.ORCA_DOCS]
+                require(bool(files), "发布版本缺少可供调研的项目文档。")
+            replay.command([*git, "archive", "--format=zip", f"--output={snap}", actual, *(["--", *files] if files else [])], cancel=stop)
             stage.mkdir()
             safe_unpack(snap, stage)
             require(stage.resolve().is_relative_to(worker.resolve()) and source.resolve().is_relative_to(worker.resolve()),
                     "Checkout paths escaped workspace")
             stage.replace(source)
+            if cache:
+                shutil.copyfile(snap, cached)
+                cached.replace(cache)
         finally:
-            for path in (git_dir, snap, stage):
+            for path in (git_dir, snap, stage, cached):
                 remove_managed(worker, path)
 
     @staticmethod
@@ -241,7 +275,8 @@ class Engine:
         img_tar, partial = worker / "image.tar", worker / "candidate.partial"
         try:
             size = int(sandbox.docker("image", "inspect", "--format", "{{.Size}}", memory["image_id"]))
-            require(size <= replay.MAX_IMAGE, "Image too large to deliver")
+            unpacked_limit = replay.MAX_UNPACKED_IMAGE[entry.get("runtime_profile", "standard")]
+            require(size <= unpacked_limit, f"Image too large to deliver ({size} bytes exceeds the {unpacked_limit}-byte profile limit)")
             sandbox.docker("image", "save", "--output", str(img_tar), memory["image_id"], memory["relay_id"], timeout=180)
             require(img_tar.stat().st_size <= replay.MAX_IMAGE, "Image archive too large to deliver")
             digest = hashlib.sha256()
@@ -252,6 +287,9 @@ class Engine:
             manifest = {"schema": 1, "repo": entry["url"], "commit": entry["commit"], "image_id": memory["image_id"],
                         "relay_id": memory["relay_id"], "image_sha256": digest.hexdigest(),
                         "deployment": memory["deployment"], "checks": memory["checks"], "launchpad_job": worker.name}
+            if "release" in entry:
+                manifest["release"] = entry["release"]
+                manifest["runtime_profile"] = entry["runtime_profile"]
             with zipfile.ZipFile(partial, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=1) as bundle:
                 bundle.write(img_tar, "image.tar")
                 bundle.write(Path(replay.__file__), "replay.py")
@@ -274,7 +312,7 @@ class Engine:
             with trace_job(self.store.root, job, "preview.reclaim", trigger="manual" if force else "ttl"):
                 replay.Sandbox(f"launchpad-{identity}-clean").down()
                 worker = self.store.work(identity)
-                for path in (worker / "source", worker / "candidate.zip"):
+                for path in (worker / "source", worker / "candidate.zip", worker / "release-context"):
                     remove_managed(worker, path)
                 memory = job["checkpoint"]
                 memory.pop("preview", None)

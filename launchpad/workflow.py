@@ -88,7 +88,7 @@ class TrialFlow:
         try:
             if not partial:
                 self.port = None
-                self.port = self.sandbox.up(self.image_id, state["deployment"], self.relay_id)
+                self.port = self.sandbox.up(self.image_id, state["deployment"], self.relay_id, self.entry.get("runtime_profile", "standard"))
                 results = replay.verify(self.port, items, self.stop)
             else:
                 results = list(prior)
@@ -107,9 +107,19 @@ class TrialFlow:
             self.record("trial_passed", checks=results)
             return {"route": "passed", "passed": True, "attempt": attempt, "trial_results": results, "changed_checks": []}
 
-        evidence = {"checks": results, "logs": self.sandbox.logs()}
-        self.record("rejected", attempt=attempt, evidence=evidence)
+        evidence = {"checks": results, "logs": "Omitted for packaged preview" if "release" in self.entry else self.sandbox.logs()}
         unavailable = results and all(item.get("status") is None for item in results)
+        if unavailable:
+            evidence["container"] = self.sandbox.state_summary()
+        self.record("rejected", attempt=attempt, evidence=evidence)
+        if unavailable and evidence["container"].get("oom_killed"):
+            return {"route": "terminal", "passed": False, "attempt": attempt, "trial_results": results, "evidence": evidence,
+                    "changed_checks": [], "failure": "应用容器因内存不足被停止（OOMKilled），没有修改启动端口或验收断言。",
+                    "failure_code": "sandbox_oom"}
+        if unavailable and len(self.entry["ports"]) == 1 and not self.entry["env_options"]:
+            return {"route": "terminal", "passed": False, "attempt": attempt, "trial_results": results, "evidence": evidence,
+                    "changed_checks": [], "failure": "固定端口的服务未通过 HTTP 就绪探测，没有可尝试的其他配置。",
+                    "failure_code": "unreachable"}
         if unavailable:
             route = "deployment"
         elif len(results) != len(items):

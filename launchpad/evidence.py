@@ -5,6 +5,9 @@ import re
 def collect(source, entry, requirement):
     context = source / entry.get("context", ".")
     paths = [source / "README.md", context / "README.md", context / entry.get("dockerfile", "Dockerfile")]
+    if "release" in entry:
+        paths.extend(source / name for name in ("docs/site/content/docs/remote-servers.mdx",
+                                                "docs/site/content/docs/cli/reference.mdx", "docs/development.md"))
     paths.extend(context / name for name in ("openapi.yaml", "openapi.json", "index.js", "src/index.js", "app.go",
                                               "main.go", "app.py", "main.py", "package.json", "pyproject.toml"))
     requested = set(re.findall(r"[a-zA-Z][a-zA-Z0-9_-]{2,}|\b\d{3}\b", requirement.lower()))

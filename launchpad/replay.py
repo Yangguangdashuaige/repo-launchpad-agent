@@ -31,7 +31,9 @@ else:
 
 
 MAX_IMAGE = 512 * 1024 * 1024
+MAX_UNPACKED_IMAGE = {"standard": MAX_IMAGE, "orca_web": 640 * 1024 * 1024}
 RELAY_IMAGE = "python:3.12-slim"
+RUNTIME_MEMORY_MB = {"standard": 256, "orca_web": 768}
 RELAY = '''
 import selectors, socket, socketserver, sys, threading
 host, port = sys.argv[1], int(sys.argv[2])
@@ -146,7 +148,10 @@ class Sandbox:
         if errors:
             raise RuntimeFailure("Sandbox cleanup failed: " + " | ".join(errors))
 
-    def up(self, image, config, relay_image):
+    def up(self, image, config, relay_image, runtime_profile="standard"):
+        if runtime_profile not in RUNTIME_MEMORY_MB:
+            raise RuntimeFailure("Unknown fixed runtime profile")
+        memory = f"{RUNTIME_MEMORY_MB[runtime_profile]}m"
         self.down()
         volumes = json.loads(self.docker("image", "inspect", "--format", "{{json .Config.Volumes}}", image))
         if volumes:
@@ -158,7 +163,7 @@ class Sandbox:
                 "--pull=never", "--network", self.network,
                 "--cap-drop=ALL", "--security-opt=no-new-privileges", "--read-only",
                 "--tmpfs", "/tmp:rw,noexec,nosuid,nodev,size=64m,mode=1777", "--pids-limit", "128",
-                "--cpus", "1", "--memory", "256m", "--memory-swap", "256m",
+                "--cpus", "1", "--memory", memory, "--memory-swap", memory,
                 "--log-opt", "max-size=1m", "--log-opt", "max-file=2"]
         for key, value in sorted(config["env"].items()):
             args.extend(["--env", f"{key}={value}"])
@@ -182,6 +187,15 @@ class Sandbox:
         except RuntimeFailure:
             return ""
 
+    def state_summary(self):
+        try:
+            state = json.loads(self.docker("inspect", "--format", "{{json .State}}", self.name, timeout=10))
+        except (RuntimeFailure, ValueError):
+            return {}
+        if not isinstance(state, dict):
+            return {}
+        return {"state": state.get("Status"), "exit_code": state.get("ExitCode"), "oom_killed": state.get("OOMKilled") is True}
+
 
 def request(port, item):
     conn = http.client.HTTPConnection("127.0.0.1", port, timeout=2)
@@ -204,7 +218,7 @@ def request(port, item):
                 "status": response.status, "passed": ok, **({"excerpt": text[:300]} if not ok else {})}
     except (OSError, http.client.HTTPException) as error:
         return {"method": item["method"], "path": item["path"], "status": None,
-                "passed": False, "error": type(error).__name__}
+                "expected_status": item["status"], "passed": False, "error": type(error).__name__}
     finally:
         conn.close()
 
@@ -246,6 +260,10 @@ def manifest_from(archive):
             isinstance(data.get(key), str) and re.fullmatch(r"sha256:[0-9a-f]{64}", data[key])
             for key in ("image_id", "relay_id")):
         raise RuntimeFailure("Invalid trial bundle")
+    profile = data.get("runtime_profile", "standard")
+    if profile != "standard" and (profile != "orca_web" or data.get("repo") != "https://github.com/stablyai/orca"
+                                  or not isinstance(data.get("release"), dict)):
+        raise RuntimeFailure("Invalid bundled runtime profile")
     return data
 
 
@@ -272,7 +290,7 @@ def load_image(path, sandbox):
 
 def reproduce(path, sandbox):
     delivery = load_image(path, sandbox)
-    port = sandbox.up(delivery["image_id"], delivery["deployment"], delivery["relay_id"])
+    port = sandbox.up(delivery["image_id"], delivery["deployment"], delivery["relay_id"], delivery.get("runtime_profile", "standard"))
     results = verify(port, delivery["checks"], sandbox.cancel)
     return delivery, port, results
 

@@ -36,6 +36,7 @@ STAGES = {
     "clean_room": "新沙箱复验", "delivered": "已交付", "expired": "预览已回收", "cancelled": "已取消", "failed": "失败",
     "researched": "项目证据已提取", "diagnosed": "已诊断失败原因", "checks_revised": "已修正验收检查",
     "workflow_passed": "工作流验收完成",
+    "release_asset": "核验官方发布包",
 }
 
 

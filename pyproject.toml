@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "repo-launchpad-agent"
-version = "0.4.0"
+version = "0.5.0"
 description = "Sandboxed launch, independent acceptance and replayable delivery for real repositories"
 readme = "README.md"
 requires-python = ">=3.11"
@@ -17,7 +17,7 @@ launchpad = "launchpad.cli:main"
 launchpad-window = "launchpad.gui:main"
 
 [tool.setuptools.package-data]
-launchpad = ["catalog.json"]
+launchpad = ["catalog.json", "orca-web.Dockerfile"]
 
 [tool.setuptools.dynamic]
 dependencies = {file = ["requirements.txt"]}

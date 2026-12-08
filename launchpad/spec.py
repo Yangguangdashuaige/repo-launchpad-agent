@@ -87,6 +87,22 @@ def catalog(path=None):
                 and all(isinstance(v, str) and len(v) <= 160 and "\n" not in v and "\x00" not in v for v in vals)
                 for key, vals in options.items()), "Invalid catalog environment options")
         entry = {**entry, "url": url, "env_options": options}
+        if "release" in entry:
+            artifact = entry["release"]
+            require(isinstance(artifact, dict) and set(artifact) == {"tag", "asset", "sha256", "web"}
+                    and url == "https://github.com/stablyai/orca" and artifact["asset"] == "orca-server-linux-x64.tar.gz"
+                    and isinstance(artifact["tag"], str) and re.fullmatch(r"v[0-9]+\.[0-9]+\.[0-9]+", artifact["tag"])
+                    and isinstance(artifact["sha256"], str) and re.fullmatch(r"[0-9a-f]{64}", artifact["sha256"])
+                    and entry.get("build_network", "none") == "none" and entry["ports"] == [6768] and not options
+                    and entry.get("runtime_profile") == "orca_web",
+                    "Invalid Orca pinned release profile")
+            web = artifact["web"]
+            require(isinstance(web, dict) and set(web) == {"asset", "sha256"}
+                    and web["asset"] == f"orca-ide_{artifact['tag'][1:]}_amd64.deb"
+                    and isinstance(web["sha256"], str) and re.fullmatch(r"[0-9a-f]{64}", web["sha256"]),
+                    "Invalid Orca pinned web companion asset")
+        else:
+            require(entry.get("runtime_profile", "standard") == "standard", "Unsupported runtime profile for this repository")
         checks(entry["checks"])
         plan({"port": entry["ports"][0], "env": entry.get("env_defaults", {})}, entry)
         result[url] = entry

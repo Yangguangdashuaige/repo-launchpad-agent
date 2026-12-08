@@ -13,6 +13,12 @@ Windows 需要 Python 3.11+（包含 Tcl/Tk 和 pip）、Git 和运行 Linux 容
 
 窗口保存历史任务与检查点。在运行中可以取消，选中历史任务后可以恢复。预览到期会在窗口运行期间自动回收，正常退出也会关闭预览，交付 ZIP 不会被删除。默认数据目录是项目根目录的 `.launchpad/`。
 
+### Orca 官方发布版
+
+仓库下拉框可选 **Orca Headless Web Preview (Linux x64)**。这个配置不编译 Electron 源码。Launchpad 固定 Orca 提交和发布版本，核验独立服务端包及同版本桌面 `.deb` 的 SHA-256，只从 `.deb` 提取 Web 静态资源，在 Docker 中启动 `orcad`。首次下载约 274 MB，已核验的输入会在本机复用。不安装或启动宿主机上的 Orca 桌面程序。
+
+此配置只验收浏览器页面。启动时禁用新配对，不挂载宿主目录，也不会把 Launchpad 的模型密钥传给 Orca。未验收 Orca 登录、项目导入或编码 Agent 执行。可重放 ZIP 记录两个固定发布包的校验值，打开预览只需本机 Docker。
+
 ## 多 Agent 模式
 
 第一次打开窗口会从 `.env.example` 创建项目根目录的 **`.env`**。点 **编辑 .env**，替换这几项并保存，不需要在 PowerShell 里设置环境变量：
@@ -72,4 +78,4 @@ checkout -> build -> research -> deployment plan -> acceptance plan -> HTTP tria
 
 项目历次迭代、架构取舍、选型缘由与验证记录见 [迭代历史.md](迭代历史.md)。
 
-受信项目在 `launchpad/catalog.json` 中维护。新增仓库前应审查其 Dockerfile 并固定提交。当前支持单服务 HTTP 项目，运行时需要外部服务、特殊凭证、自定义卷或多容器拓扑的仓库不在范围内。
+受信项目在 `launchpad/catalog.json` 中维护。常规项目审查 Dockerfile 并固定提交。Orca 使用单独审查过的官方发布包构建配方。依赖未授权外部服务、特殊凭证、自定义卷或多容器拓扑的运行方式不在范围内。

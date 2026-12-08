@@ -27,5 +27,26 @@
       {"method": "GET", "path": "/", "status": 200, "contains": "Hostname:"},
       {"method": "GET", "path": "/health", "status": 200}
     ]
+  },
+  {
+    "name": "Orca Headless Web Preview (Linux x64)",
+    "url": "https://github.com/stablyai/orca",
+    "commit": "9b7ca5a77472a1227fe0b4faa3f2321c00014405",
+    "release": {
+      "tag": "v1.4.298",
+      "asset": "orca-server-linux-x64.tar.gz",
+      "sha256": "cf18b10babdc427e75d12726299b3c81225f4a7b8299cd32262ea795b9abf14d",
+      "web": {
+        "asset": "orca-ide_1.4.298_amd64.deb",
+        "sha256": "432d9b8e0d9d485f6debf5a8aab9a55356d369a2e3db3016b3edbad8486b9434"
+      }
+    },
+    "build_network": "none",
+    "official_bases": ["python:3.12-slim"],
+    "runtime_profile": "orca_web",
+    "ports": [6768],
+    "checks": [
+      {"method": "GET", "path": "/", "status": 200, "contains": "Orca"}
+    ]
   }
 ]

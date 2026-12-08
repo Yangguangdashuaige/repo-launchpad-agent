@@ -1,7 +1,7 @@
 import tempfile
 import unittest
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from launchpad.agents import AcceptanceAgent, TransientModelError
 from launchpad.evidence import collect
@@ -121,6 +121,20 @@ class WorkflowTests(unittest.TestCase):
             self.assertEqual(self.flow(second, "").run(database, "job")["attempt"], 1)
         self.assertEqual(first.calls, ["research", "deploy"])
         self.assertEqual(second.calls, ["deploy"])
+
+    def test_matching_read_only_baseline_proves_status_mismatch_without_model_rework(self):
+        self.entry = catalog()["https://github.com/traefik/whoami"]
+        expected = {"method": "GET", "path": "/health", "status": 503}
+        model = Mock()
+        model.ask.side_effect = [{"findings": []}, {"port": 80, "env": {}}, {"checks": [expected]}]
+        with patch("launchpad.workflow.replay.verify", return_value=[{"passed": True, "status": 200},
+                   {"passed": True, "status": 200}, {"passed": False, "status": 200}]):
+            result = self.flow(model, "Read default /health without affecting its state; expect 503").run(self.root / "graph.sqlite3", "job")
+        self.assertFalse(result["passed"])
+        self.assertEqual(result["failure_code"], "diagnosis_unmet")
+        self.assertEqual(result["checks"][-1], expected)
+        self.assertEqual(model.ask.call_count, 3)
+        self.assertEqual(self.sandbox.starts, 1)
 
 
 if __name__ == "__main__":

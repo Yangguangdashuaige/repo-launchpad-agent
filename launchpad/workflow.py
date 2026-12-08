@@ -50,8 +50,9 @@ class TrialFlow:
     def research(self, state):
         self.stop()
         source = collect(self.source, self.entry, self.requirement)
-        findings = ResearchAgent(self.model).collect(source, self.requirement)
-        self.record("researched", sources=list(source), findings=findings)
+        researcher = ResearchAgent(self.model)
+        findings = researcher.collect(source, self.requirement)
+        self.record("researched", sources=list(source), findings=findings, degraded=researcher.degraded)
         return {"observations": {"source": source, "findings": findings}}
 
     def plan_deploy(self, state):
@@ -63,8 +64,12 @@ class TrialFlow:
     def design_checks(self, state):
         self.stop()
         items = self.verifier.design(self.entry, state["observations"], self.requirement)
+        coverage = ("catalog_covers_requirement" if items == self.entry["checks"] else "user_and_catalog") if self.requirement.strip() else "catalog"
         self.record("acceptance_plan", mode="model" if self.model else "policy",
-                    source="user_and_catalog" if self.requirement else "catalog", checks=items)
+                    source=coverage, checks=items)
+        active = current()
+        if active:
+            active.add(checks=len(items), baseline_count=len(self.entry["checks"]), reason_code=coverage)
         return {"checks": items}
 
     def verify_app(self, state):
@@ -117,6 +122,17 @@ class TrialFlow:
 
     def diagnose(self, state):
         self.stop()
+        mismatch = self.observed_status_mismatch(state)
+        if mismatch:
+            # The exact same read-only request passed the baseline and then
+            # returned the same value against a different expected status.
+            # There is no invalid probe to repair or deployment to retry.
+            details = [{"index": i, "expected": state["checks"][i]["status"], "actual": state["trial_results"][i]["status"]}
+                       for i in mismatch]
+            observed = "、".join(f"预期 {x['expected']}，实际 {x['actual']}" for x in details)
+            failure = "同一只读请求的两次实测一致，未达到用户要求（" + observed + "）。"
+            self.record("diagnosed", route="unmet", reason=failure, source="matching_read_only_probe", results=details)
+            return {"route": "terminal", "failure": failure, "failure_code": "diagnosis_unmet"}
         if not self.model:
             return {"route": "terminal", "failure": "服务有 HTTP 响应，但未通过预设验收，已保留失败证据。",
                     "failure_code": "assertion_mismatch"}
@@ -127,6 +143,19 @@ class TrialFlow:
             return {"route": "terminal", "diagnosis": diagnosis, "failure": "验收未通过：" + diagnosis["reason"],
                     "failure_code": "diagnosis_" + route}
         return {"route": route, "diagnosis": diagnosis}
+
+    def observed_status_mismatch(self, state):
+        items, results = state["checks"], state["trial_results"]
+        baseline = len(self.entry["checks"])
+        if len(items) != len(results) or any(item["method"] != "GET" for item in items):
+            return []
+        seen = {(check["path"], row.get("status")) for check, row in zip(items[:baseline], results[:baseline], strict=True)
+                if row.get("passed") is True}
+        failures = [i for i, row in enumerate(results) if row.get("passed") is not True]
+        if any(i < baseline or type(results[i].get("status")) is not int or results[i]["status"] == items[i]["status"]
+               or (items[i]["path"], results[i]["status"]) not in seen for i in failures):
+            return []
+        return failures
 
     @staticmethod
     def can_repair(state, key):

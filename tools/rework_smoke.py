@@ -75,7 +75,13 @@ def run(directory):
                 spans = {record["id"]: record for record in snapshot["spans"]}
                 calls = [record for record in spans.values() if record["name"] == "model.chat"]
                 assert len(calls) == len(LocalModel.calls) and all(record["attrs"]["input_tokens"] == 11 for record in calls)
-                assert all(spans[record["parent"]]["name"].startswith("graph.") for record in calls)
+                def under_graph(record):
+                    while record["parent"]:
+                        record = spans[record["parent"]]
+                        if record["name"].startswith("graph."):
+                            return True
+                    return False
+                assert all(under_graph(record) for record in calls)
                 assert any(record["name"] == "http.check" for record in spans.values())
                 assert summarize(snapshot)["overall"]["delivered"] == 1
                 if not objective:

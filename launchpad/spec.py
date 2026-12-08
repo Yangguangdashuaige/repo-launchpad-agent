@@ -46,7 +46,8 @@ def checks(value):
                 and all(ord(c) in range(33, 127) for c in path) and "\\" not in path, "Checks must use relative HTTP paths")
         parts = urlsplit(path)
         require(not (parts.scheme or parts.netloc or parts.fragment), "External URLs are not allowed")
-        require(type(item.get("status")) is int and 200 <= item["status"] <= 499, "Invalid expected HTTP status")
+        require(type(item.get("status")) is int and 200 <= item["status"] <= 599,
+                "Expected a final HTTP status from 200 to 599")
         require("contains" not in item or isinstance(item["contains"], str) and 0 < len(item["contains"]) <= 500,
                 "Invalid expected response text")
         require("body" not in item or item["method"] == "POST", "GET may not contain a body")

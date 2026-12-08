@@ -80,6 +80,12 @@ class TestSpec(unittest.TestCase):
             with self.assertRaises(LaunchError):
                 checks([{"method": "GET", "path": p, "status": 200}])
 
+    def test_expected_5xx_is_a_valid_assertion_not_an_automatic_success(self):
+        probe = {"method": "GET", "path": "/health", "status": 503}
+        self.assertEqual(checks([probe]), [probe])
+        with self.assertRaises(LaunchError):
+            checks([{**probe, "status": 600}])
+
     def test_acceptance_independent_and_bounded(self):
         cfg = entry()
         deploy = DeployAgent()
@@ -88,8 +94,9 @@ class TestSpec(unittest.TestCase):
         self.assertEqual(AcceptanceAgent(ModelStub({"checks": [extra]})).design(cfg, {}, "Check health"), cfg["checks"] + [extra])
         with self.assertRaises(LaunchError):
             AcceptanceAgent().design(cfg, {}, "not supported in policy mode")
+        self.assertEqual(AcceptanceAgent(ModelStub({"checks": [cfg["checks"][0]]})).design(cfg, {}, "Run the same root check"), cfg["checks"])
         with self.assertRaises(LaunchError):
-            AcceptanceAgent(ModelStub({"checks": cfg["checks"]})).design(cfg, {}, "more checks")
+            AcceptanceAgent(ModelStub({"checks": []})).design(cfg, {}, "more checks")
 
     def test_two_roles_use_independent_model_requests(self):
         server = HTTPServer(("127.0.0.1", 0), ModelHandler)

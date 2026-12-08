@@ -3,12 +3,14 @@ import json
 import os
 import re
 import socket
+import ssl
+from http.client import IncompleteRead
 import urllib.error
 import urllib.request
 from urllib.parse import urlsplit
 
 from .spec import LaunchError, checks, plan, require
-from .telemetry import observe
+from .telemetry import current, observe
 
 
 class NoRedirect(urllib.request.HTTPRedirectHandler):
@@ -18,6 +20,16 @@ class NoRedirect(urllib.request.HTTPRedirectHandler):
 
 class TransientModelError(LaunchError):
     """A request eligible for a bounded retry at this graph node."""
+
+
+class ModelPayloadError(LaunchError):
+    """The provider responded but the model content was not usable JSON."""
+
+
+class ResearchContractError(LaunchError):
+    def __init__(self, code, message):
+        super().__init__(message)
+        self.code = code
 
 
 class Model:
@@ -86,15 +98,18 @@ class Model:
             raise LaunchError(f"模型服务返回 HTTP {error.code}，请检查 .env 中的接口、模型名和密钥。") from None
         except urllib.error.URLError as error:
             call.result("error", reason_code="model_transport", error_type=type(error.reason).__name__)
-            if isinstance(error.reason, (TimeoutError, ConnectionError, socket.gaierror)):
+            if isinstance(error.reason, (TimeoutError, ConnectionError, socket.gaierror, ssl.SSLEOFError)):
                 raise TransientModelError(f"模型连接暂时失败（{type(error.reason).__name__}）") from None
             raise LaunchError(f"模型连接失败（{type(error.reason).__name__}）") from None
-        except (TimeoutError, ConnectionError):
+        except (TimeoutError, ConnectionError, ssl.SSLEOFError, IncompleteRead):
             call.result("error", reason_code="model_transport")
             raise TransientModelError("模型请求暂时中断或超时") from None
-        except (OSError, ValueError, TypeError, KeyError, IndexError) as error:
+        except (ValueError, TypeError, KeyError, IndexError) as error:
             call.result("error", reason_code="model_response", error_type=type(error).__name__)
-            raise LaunchError(f"Model call failed ({type(error).__name__}); check configuration or use policy mode") from None
+            raise ModelPayloadError("模型已回复，但没有返回可解析的 JSON 对象。") from None
+        except OSError as error:
+            call.result("error", reason_code="model_transport", error_type=type(error).__name__)
+            raise LaunchError(f"模型连接失败（{type(error).__name__}）") from None
 
 
 class DeployAgent:
@@ -129,15 +144,18 @@ class AcceptanceAgent:
             return checks(baseline)
         result = self.model.ask(
             "You are an independent acceptance agent. Return {checks: [{method, path, status, body?, contains?, json_equals?}]}. "
-            "Use only documented GET/POST endpoints relative to the preview. Translate every requested condition into concrete HTTP assertions. "
+            "Use only documented GET/POST endpoints relative to the preview. Translate every requested condition and no unrelated condition into concrete HTTP assertions. "
             "Use body for request JSON and json_equals for exact response JSON. If unable to express the requirements, return {unsupported: true}. "
-            "Do not infer success from startup logs. Do not restate baseline checks as a substitute for additional requirements.",
+            "If an existing baseline check already implements a requested assertion, copy that matching check verbatim in your checks list. "
+            "Do not return an empty list or add a new check merely for novelty. Do not infer success from startup logs.",
             requirement,
             {"source": source, "baseline_checks": baseline})
         require(isinstance(result, dict) and set(result) == {"checks"}, "The requested acceptance cannot be expressed as HTTP checks")
-        extra = [item for item in checks(result["checks"]) if item not in baseline]
-        require(not requirement or extra, "Model returned no new checks for the free-text request")
-        return checks(baseline + extra)
+        merged = list(baseline)
+        for item in checks(result["checks"]):
+            if item not in merged:
+                merged.append(item)
+        return checks(merged)
 
     def revise(self, check_list, indices, observations, requirement, diagnosis):
         originals = [check_list[i] for i in indices]
@@ -161,22 +179,53 @@ class AcceptanceAgent:
 class ResearchAgent:
     def __init__(self, model=None):
         self.model = model
+        self.degraded = False
 
     def collect(self, excerpts, requirement):
         if not self.model:
             return []
-        result = self.model.ask(
-            "You are the read-only repository research agent. Return {findings: [{source: an exact evidence ID, fact: string}]}. "
-            "Identify facts about runtime ports, configuration, routes, and query/header semantics relevant to the requirement. "
-            "Do not infer undocumented behavior or invent evidence IDs. Return an empty findings list when evidence is insufficient.",
-            requirement or "Find documented startup and baseline HTTP facts for this pinned repository.", excerpts)
-        require(isinstance(result, dict) and set(result) == {"findings"} and isinstance(result["findings"], list)
-                and len(result["findings"]) <= 10, "调研 Agent 返回了无效的证据清单。")
+        role = ("You are the read-only repository research agent. Return exactly one JSON object with the single key `findings`. "
+                "Give at most SIX findings: select only the strongest facts about startup and the requested HTTP behavior. "
+                "Each item has exactly two fields: `source` (copy an evidence ID verbatim) and `fact` (one short sentence). "
+                "Do not invent missing evidence or list every excerpt. If there are no confirmed facts return {\"findings\": []}.")
+        objective = requirement or "Find the minimum documented startup and HTTP facts for the pinned repository."
+        feedback = ""
+        for attempt in (1, 2):
+            with observe("research.contract", attempt=attempt) as trace:
+                try:
+                    result = self.model.ask(role + feedback, objective, excerpts)
+                    return self.validate(result, excerpts, trace)
+                except (ResearchContractError, ModelPayloadError) as error:
+                    code = error.code if isinstance(error, ResearchContractError) else "research_json"
+                    trace.result("error", reason_code=code)
+                    feedback = " Your previous reply was rejected (" + code + "). Return the required JSON only, with no more than six items."
+        self.degraded = True
+        trace = current()
+        if trace:
+            trace.add(degraded=True, contract_attempts=2, reason_code="research_excerpt_fallback")
+        # Notes are optional. Every downstream role still receives the original,
+        # pinned excerpts. Do not invent a validated finding after both failures.
+        return []
+
+    @staticmethod
+    def validate(result, excerpts, trace):
+        shape = type(result).__name__
+        items = result.get("findings") if isinstance(result, dict) else None
+        problem = ("research_not_object" if not isinstance(result, dict) else
+                   "research_missing_findings" if "findings" not in result else
+                   "research_extra_keys" if set(result) != {"findings"} else
+                   "research_not_list" if not isinstance(items, list) else
+                   "research_too_many" if len(items) > 10 else None)
+        trace.add(response_kind=shape, response_items=len(items) if isinstance(items, list) else None)
+        if problem:
+            raise ResearchContractError(problem, "调研结果的证据列表格式或数量不符合约定。")
         findings = result["findings"]
         for item in findings:
-            require(isinstance(item, dict) and set(item) == {"source", "fact"} and isinstance(item["source"], str)
-                    and item["source"] in excerpts and isinstance(item["fact"], str) and 0 < len(item["fact"]) <= 600,
-                    "调研 Agent 引用的来源不在本次仓库证据中。")
+            if not (isinstance(item, dict) and set(item) == {"source", "fact"} and isinstance(item["source"], str)
+                    and isinstance(item["fact"], str) and 0 < len(item["fact"]) <= 600):
+                raise ResearchContractError("research_bad_item", "调研证据项必须有来源 ID 和简短事实。")
+            if item["source"] not in excerpts:
+                raise ResearchContractError("research_unknown_source", "调研结果引用了本次没有提供的证据 ID。")
         return findings
 
 

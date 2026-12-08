@@ -111,7 +111,7 @@ class TraceWindow:
                 self.selected.set(next(iter(rows), ""))
             self.render_trace()
             stats = summary["overall"]
-            self.message.set(f"最近最多 200 条匹配 Trace · 已观测 {stats['jobs']} 个任务 · 交付 {percent(stats['delivered'], stats['resolved'])}")
+            self.message.set(f"最近最多 200 条匹配 Trace · 已观测 {stats['jobs']} 个任务 · 展示交付 {percent(stats['preview_delivered'], stats['resolved'])}")
         except (OSError, sqlite3.Error) as error:
             self.message.set(f"无法读取 Trace（{type(error).__name__}）。")
 

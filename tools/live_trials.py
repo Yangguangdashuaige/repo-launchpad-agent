@@ -28,7 +28,7 @@ CASES = {
 }
 VISIBLE = {"reason_code", "error_type", "http_status", "input_tokens", "output_tokens", "role", "outcome",
            "response_kind", "response_items", "route", "phase", "attempt", "reused_image", "reused_preview", "repair_checks",
-           "repair_deployment"}
+           "repair_deployment", "kind"}
 
 
 def meets_case(case, job, spans, baseline):
@@ -41,7 +41,9 @@ def meets_case(case, job, spans, baseline):
     if job["stage"] != "delivered":
         return False
     if case in {"echo-baseline", "whoami-health", "orca-preview"}:
-        return state["checks"] == baseline
+        kind = "runtime_entry" if case == "orca-preview" else "functional_http"
+        return (state["checks"] == baseline and state.get("preview_kind") == kind and
+                Path(state["showcase"]).is_file() and (case != "orca-preview" or len(state["report"]["clean_room"]) == 2))
     return any(row.get("method") == "GET" and row.get("expected_status") == row.get("status") == 418
                and urlsplit(row["path"]).path == "/" and parse_qs(urlsplit(row["path"]).query).get("x-set-response-status-code") == ["418"]
                for row in state["report"]["clean_room"])

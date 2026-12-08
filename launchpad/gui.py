@@ -19,8 +19,10 @@ from tkinter import filedialog, messagebox, ttk
 from .agents import Model
 from .dependencies import activate_local, graph_available
 from .engine import Engine
+from .public_preview import entry_for
 from .replay import Sandbox, manifest_from, reproduce
 from .settings import ensure_env, load_env
+from .showcase import KINDS, read_archive, write
 from .spec import LaunchError, catalog, repo_url, require
 from .store import Store
 from .telemetry import observe, trace_job, trace_label
@@ -37,12 +39,12 @@ STAGES = {
     "researched": "项目证据已提取", "diagnosed": "已诊断失败原因", "checks_revised": "已修正验收检查",
     "workflow_passed": "工作流验收完成",
     "release_asset": "核验官方发布包",
+    "showcase_building": "生成项目展示", "showcase_ready": "展示已交付 · 未启动服务",
 }
 
 
 def compose_payload(entries, repository, mode, requirement, ttl, settings, label=""):
     url = repo_url(repository.strip())
-    require(url in entries, "仓库未在受信目录中，请从下拉框选择项目。")
     require(mode in MODES.values(), "请选择运行模式。")
     try:
         seconds = int(ttl)
@@ -52,9 +54,9 @@ def compose_payload(entries, repository, mode, requirement, ttl, settings, label
     require(len(requirement) <= 1500, "验收要求最多 1500 字。")
     label = label.strip()
     require(not label or trace_label(label) == label, "实验标签仅支持字母、数字、点、下划线和短横线，最多 40 字符。")
-    if mode == "model":
+    if mode == "model" and url in entries:
         Model(settings)  # Validate .env before starting a potentially long build.
-    return {"entry": entries[url], "mode": mode, "requirement": requirement if mode == "model" else "", "ttl": seconds,
+    return {"entry": entry_for(entries, url), "mode": mode, "requirement": requirement if mode == "model" else "", "ttl": seconds,
             "trace_label": label}
 
 
@@ -107,7 +109,7 @@ class LaunchpadWindow:
         inputs = ttk.LabelFrame(panel, text="新建试跑", padding=(12, 8))
         inputs.grid(row=1, column=0, sticky="ew")
         inputs.columnconfigure(1, weight=1)
-        ttk.Label(inputs, text="GitHub 仓库").grid(row=0, column=0, sticky="w", padx=(0, 10))
+        ttk.Label(inputs, text="公开 GitHub 仓库").grid(row=0, column=0, sticky="w", padx=(0, 10))
         ttk.Combobox(inputs, textvariable=self.repository, values=tuple(self.entries)).grid(row=0, column=1, sticky="ew")
         ttk.Label(inputs, text="运行模式").grid(row=1, column=0, sticky="w", pady=6)
         modes = ttk.Frame(inputs)
@@ -124,7 +126,7 @@ class LaunchpadWindow:
         options.grid(row=3, column=1, sticky="ew", pady=(7, 0))
         ttk.Label(options, text="预览保留（秒）").pack(side="left")
         ttk.Entry(options, textvariable=self.ttl, width=8).pack(side="left", padx=(6, 10))
-        ttk.Checkbutton(options, text="构建后暂停", variable=self.pause).pack(side="left")
+        ttk.Checkbutton(options, text="受信项目构建后暂停", variable=self.pause).pack(side="left")
         ttk.Label(options, text="实验标签（选填）").pack(side="left", padx=(10, 3))
         ttk.Entry(options, textvariable=self.trace_label, width=11).pack(side="left")
         self.start_btn = ttk.Button(options, text="开始试跑", command=self.start)
@@ -143,10 +145,10 @@ class LaunchpadWindow:
         commands.grid(row=3, column=0, sticky="ew", pady=(0, 6))
         self.resume_btn = ttk.Button(commands, text="恢复任务", command=self.resume)
         self.cancel_btn = ttk.Button(commands, text="取消任务", command=self.cancel)
-        self.preview_btn = ttk.Button(commands, text="打开预览", command=self.preview)
+        self.preview_btn = ttk.Button(commands, text="打开效果展示", command=self.preview)
         self.stop_btn = ttk.Button(commands, text="关闭预览", command=self.stop)
         self.save_btn = ttk.Button(commands, text="另存 ZIP", command=self.save_bundle)
-        self.replay_btn = ttk.Button(commands, text="重放 ZIP", command=self.replay_bundle)
+        self.replay_btn = ttk.Button(commands, text="打开 / 重放 ZIP", command=self.replay_bundle)
         self.trace_btn = ttk.Button(commands, text="当前 Trace", command=lambda: self.open_trace(self.selected))
         for button in (self.resume_btn, self.cancel_btn, self.preview_btn, self.stop_btn, self.save_btn, self.replay_btn, self.trace_btn):
             button.pack(side="left", padx=(0, 6))
@@ -164,7 +166,8 @@ class LaunchpadWindow:
     def open_trace(self, job=None):
         from .trace_ui import TraceWindow
         try:
-            TraceWindow(self.root, self.store.root, tuple(self.entries), job)
+            urls = tuple(dict.fromkeys((*self.entries, *(item["payload"]["entry"]["url"] for item in self.store.recent()))))
+            TraceWindow(self.root, self.store.root, urls, job)
         except (OSError, sqlite3.Error) as error:
             self.status.set(f"无法打开本地 Trace（{type(error).__name__}）。")
 
@@ -223,7 +226,11 @@ class LaunchpadWindow:
             self.append(f"{stamp}  {title}" + ("\n" + json.dumps(event["detail"], ensure_ascii=False, indent=2) if event["detail"] else ""))
             self.last_event = event["seq"]
         checkpoint = job["checkpoint"]
-        if job["stage"] == "delivered":
+        if checkpoint.get("showcase"):
+            kind = KINDS.get(checkpoint.get("preview_kind"), "效果展示")
+            suffix = "本机服务可用" if job["stage"] == "delivered" else "可离线查看，也可另存 ZIP"
+            artifact = f"{kind}    ·    {suffix}"
+        elif job["stage"] == "delivered":
             artifact = f"预览 {checkpoint['preview']}    ·    ZIP 可另存"
         elif checkpoint.get("bundle"):
             artifact = "预览已回收，交付 ZIP 仍可另存或重放。"
@@ -235,9 +242,9 @@ class LaunchpadWindow:
     def buttons(self, job=None):
         stage = job["stage"] if job else None
         idle = not self.busy and not self.closing
-        for widget, active in ((self.start_btn, idle), (self.resume_btn, idle and stage not in {None, "delivered", "expired"}),
+        for widget, active in ((self.start_btn, idle), (self.resume_btn, idle and stage not in {None, "delivered", "expired", "showcase_ready"}),
                                (self.cancel_btn, bool(self.running_job)), (self.stop_btn, idle and stage == "delivered"),
-                               (self.preview_btn, stage == "delivered"),
+                               (self.preview_btn, bool(job and (job["checkpoint"].get("showcase") or stage == "delivered"))),
                                (self.save_btn, idle and job and job["checkpoint"].get("bundle")), (self.replay_btn, idle),
                                (self.trace_btn, bool(job))):
             widget.state(["!disabled"] if active else ["disabled"])
@@ -309,7 +316,8 @@ class LaunchpadWindow:
         identity = self.selected
         try:
             settings = load_env(self.env)
-            if self.store.read(identity)["payload"]["mode"] == "model":
+            payload = self.store.read(identity)["payload"]
+            if payload["mode"] == "model" and payload["entry"].get("intake") != "public":
                 Model(settings)
             self.perform("恢复任务", lambda: Engine(self.store, settings=settings).run(identity, resume=True), identity)
         except (LaunchError, OSError, ValueError) as error:
@@ -322,6 +330,10 @@ class LaunchpadWindow:
 
     def preview(self):
         job = self.store.read(self.selected)
+        local = job["checkpoint"].get("showcase")
+        if local and Path(local).is_file():
+            webbrowser.open(Path(local).resolve().as_uri())
+            return
         url = job["checkpoint"].get("preview")
         if job["stage"] == "delivered" and url:
             webbrowser.open(url)
@@ -345,16 +357,25 @@ class LaunchpadWindow:
     def replay_bundle(self):
         checkpoint = self.store.read(self.selected)["checkpoint"] if self.selected else {}
         stored = Path(checkpoint["bundle"]) if checkpoint.get("bundle") else None
-        path = filedialog.askopenfilename(parent=self.root, title="选择可信的交付 ZIP",
+        path = filedialog.askopenfilename(parent=self.root, title="选择交付 ZIP（仅重放可信镜像）",
                                           initialdir=str(stored.parent) if stored else str(self.project),
                                           initialfile=stored.name if stored else "", filetypes=[("ZIP 交付包", "*.zip")])
         if path:
-            self.perform("重放 ZIP", lambda: self.verify_bundle(path))
+            self.perform("打开 / 重放 ZIP", lambda: self.verify_bundle(path))
 
     def verify_bundle(self, path):
         sandbox = Sandbox(f"launchpad-replay-{uuid.uuid4().hex[:12]}")
         try:
             with zipfile.ZipFile(path) as archive:
+                if "manifest.json" not in archive.namelist() and "showcase.json" in archive.namelist():
+                    data = read_archive(archive)
+                    # Re-render imported structured data. Do not open untrusted HTML straight from the ZIP.
+                    imported = self.store.root / "imports"
+                    imported.mkdir(exist_ok=True)
+                    page = imported / f"{uuid.uuid4().hex}.html"
+                    write(page, data)
+                    webbrowser.open(page.resolve().as_uri())
+                    return "已打开离线效果展示。此交付包没有运行镜像。"
                 origin = manifest_from(archive).get("launchpad_job")
             job = None
             if isinstance(origin, str):

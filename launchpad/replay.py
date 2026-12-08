@@ -10,6 +10,7 @@ import tempfile
 import time
 import uuid
 import zipfile
+from html.parser import HTMLParser
 from pathlib import Path
 
 if __package__:
@@ -251,6 +252,53 @@ def verify(port, check_list, cancel=lambda: None, startup_timeout=16):
     return results
 
 
+def local_asset_path(value):
+    return (isinstance(value, str) and value.startswith("/") and not value.startswith("//")
+            and len(value) <= 300 and all(33 <= ord(c) <= 126 and c not in "\\#" for c in value))
+
+
+class EntryAssets(HTMLParser):
+    def __init__(self):
+        super().__init__(convert_charrefs=True)
+        self.scripts = []
+
+    def handle_starttag(self, tag, attrs):
+        if tag == "script":
+            value = dict(attrs).get("src") or ""
+            if value.startswith("./"):
+                value = value[1:]
+            if local_asset_path(value) and value.split("?", 1)[0].endswith(".js"):
+                self.scripts.append(value)
+
+
+def verify_entry_asset(port, stop):
+    """Probe the reviewed Web client's same-origin module without executing it."""
+    def get(path, limit):
+        stop()
+        client = http.client.HTTPConnection("127.0.0.1", port, timeout=4)
+        try:
+            client.request("GET", path)
+            reply = client.getresponse()
+            return reply.status, reply.getheader("Content-Type", "").lower(), reply.read(limit)
+        except (OSError, http.client.HTTPException):
+            return None, "", b""
+        finally:
+            client.close()
+
+    status, mime, body = get("/", 96 * 1024)
+    parser = EntryAssets()
+    if status == 200 and "text/html" in mime:
+        try:
+            parser.feed(body.decode("utf-8", "replace"))
+        except (ValueError, AssertionError):
+            pass
+    for path in dict.fromkeys(parser.scripts[:5]):
+        status, mime, data = get(path, 2048)
+        if status == 200 and mime.split(";")[0].strip() in {"application/javascript", "text/javascript"} and data:
+            return {"method": "GET", "path": path, "expected_status": 200, "status": 200, "passed": True}
+    raise RuntimeFailure("Web 页面没有通过同源 JavaScript 入口复验。")
+
+
 def manifest_from(archive):
     info = archive.getinfo("manifest.json")
     if info.file_size > 100_000:
@@ -292,6 +340,10 @@ def reproduce(path, sandbox):
     delivery = load_image(path, sandbox)
     port = sandbox.up(delivery["image_id"], delivery["deployment"], delivery["relay_id"], delivery.get("runtime_profile", "standard"))
     results = verify(port, delivery["checks"], sandbox.cancel)
+    if delivery.get("runtime_profile") == "orca_web" and results and all(item["passed"] for item in results):
+        with observe("showcase.web_assets") as proof:
+            results.append(verify_entry_asset(port, sandbox.cancel))
+            proof.add(http_status=results[-1]["status"])
     return delivery, port, results
 
 

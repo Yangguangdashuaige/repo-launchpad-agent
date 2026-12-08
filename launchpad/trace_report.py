@@ -11,8 +11,9 @@ from statistics import median
 
 STAGES = {"source.checkout", "source.release", "sandbox.build", "graph.research", "graph.plan_deploy", "graph.design_checks",
           "graph.verify_app", "graph.diagnose", "graph.repair_deploy", "graph.repair_checks",
-          "bundle.pack", "bundle.clean_room", "bundle.publish"}
-RESOLVED = {"delivered", "failed"}
+          "bundle.pack", "bundle.clean_room", "bundle.publish", "source.public_pin", "source.public_evidence",
+          "showcase.compose", "showcase.curation", "showcase.publish", "showcase.web_assets"}
+RESOLVED = {"delivered", "failed", "showcase_ready"}
 
 
 def percent(count, total):
@@ -67,7 +68,8 @@ def summarize(snapshot):
         reason = status_reason(items, tail) if answer == "failed" else ""
         if reason:
             failures[reason] += 1
-        run = {**trace, "outcome": answer, "release": tail["attrs"].get("revision", "unknown"), "failure": reason, "model": model_name,
+        run = {**trace, "outcome": answer, "preview_kind": tail["attrs"].get("kind", "unknown"),
+               "release": tail["attrs"].get("revision", "unknown"), "failure": reason, "model": model_name,
                "invocations": len(invocations),
                "initial_wait_ms": round(max(0, invocations[0]["start_ns"] - trace["created_ns"]) / 1e6, 1),
                "active_ms": round(sum(s["elapsed_ms"] or 0 for s in invocations), 1),
@@ -85,8 +87,10 @@ def summarize(snapshot):
         tried = [r for r in terminal if r["first_trial_pass"] is not None]
         repaired = [r for r in terminal if r["repair_checks"] or r["repair_deployment"]]
         delivered = [r for r in terminal if r["outcome"] == "delivered"]
+        kinds = Counter(r["preview_kind"] for r in terminal if r["preview_kind"] != "unknown")
         return {"jobs": len(entries), "outcomes": dict(Counter(r["outcome"] for r in entries)),
                 "resolved": len(terminal), "delivered": len(delivered), "first_trial_n": len(tried),
+                "preview_kinds": dict(kinds), "preview_delivered": len(delivered) + kinds["documentation"] + kinds["static_site"],
                 "first_trial_pass": sum(r["first_trial_pass"] for r in tried), "reworked": len(repaired),
                 "reworked_delivered": sum(r["outcome"] == "delivered" for r in repaired),
                 "image_reuse": sum(r["reused_image"] for r in entries),
@@ -115,18 +119,19 @@ def markdown(summary):
     numbers = summary["overall"]
     delays = numbers["time"]
     lines = ["# Repo Launchpad 效果总结", "", f"- 已观测任务 {numbers['jobs']} 个，完成态 {numbers['resolved']} 个。",
-             f"- 交付率 {percent(numbers['delivered'], numbers['resolved'])}。",
+             f"- 展示交付率 {percent(numbers['preview_delivered'], numbers['resolved'])}，其中运行交付 {percent(numbers['delivered'], numbers['resolved'])}。",
+             f"- 新分级：HTTP 功能 {numbers['preview_kinds'].get('functional_http', 0)}，运行入口 {numbers['preview_kinds'].get('runtime_entry', 0)}，静态页面 {numbers['preview_kinds'].get('static_site', 0)}，文档导览 {numbers['preview_kinds'].get('documentation', 0)}。",
              f"- 首轮验收通过率 {percent(numbers['first_trial_pass'], numbers['first_trial_n'])}。",
              f"- 返工后交付 {percent(numbers['reworked_delivered'], numbers['reworked'])}，已有镜像复用 {numbers['image_reuse']} 个任务。",
              f"- 成功交付的活跃耗时 P50 {ms(delays['p50_ms'])}，P95 {ms(delays['p95_ms'])}，有效样本 {delays['n']}。",
              f"- 创建到首次执行的等待 P50 {ms(numbers['initial_wait']['p50_ms'])}，单独统计，不计入活跃耗时。",
              "", "## 可比较的实验分组", "",
-             "| 仓库 / 提交 | 模式 / 模型 | 需求 | 标签 | 版本 | 交付 | 首轮验收 | 返工后交付 | P50 / P95 |",
+             "| 仓库 / 提交 | 模式 / 模型 | 需求 | 标签 | 版本 | 展示 / 运行 | 首轮验收 | 返工后交付 | P50 / P95 |",
              "|---|---|---|---|---|---|---|---|---|"]
     for row in summary["cohorts"]:
         t = row["time"]
         lines.append(f"| {row['repo'].removeprefix('https://github.com/')} / `{row['commit'][:8]}` | {row['mode']} / {row['model']} | {row['workload']} | "
-                     f"{row['label'] or '—'} | {row['release']} | {percent(row['delivered'], row['resolved'])} | "
+                     f"{row['label'] or '—'} | {row['release']} | {row['preview_delivered']} / {row['delivered']} | "
                      f"{percent(row['first_trial_pass'], row['first_trial_n'])} | {percent(row['reworked_delivered'], row['reworked'])} | "
                      f"{ms(t['p50_ms'])} / {ms(t['p95_ms'])} (n={t['n']}) |")
     lines.extend(["", "## 失败原因与耗时", ""])
@@ -145,7 +150,7 @@ def markdown(summary):
         lines.append(f"| {item['role']} | {item['model']} | {item['calls']} / {item['errors']} | "
                      f"{item['usage_calls']}/{item['calls']} | {inp} / {out} | {ms(item['p50_ms'])} / {ms(item['p95_ms'])} |")
     lines.extend(["", "## 统计口径与下一轮比较", "",
-                  "- 交付率分母为最后一次执行已交付或失败的任务，不含暂停、取消、运行中与只有回收记录的旧任务。",
+                  "- 交付率分母为最后一次执行已交付或失败的任务，不含暂停、取消、运行中与只有回收记录的旧任务。文档与静态页面不会算成运行交付。旧版本没有分级，仅保留原运行交付口径。",
                   "- 首轮通过率仅统计已有验收结果的完成态任务。返工后交付是相关性，不代表返工带来的因果提升。",
                   "- 活跃耗时为各次执行片段之和，不含暂停等待。存在未关闭片段的任务不进入耗时分位数。P95 使用最近秩，样本少于 20 时不宜下尾延迟结论。各阶段有父子重叠，不能相加成总耗时。",
                   "- Token 只累计供应商明确返回的计数，不用 0 填补缺失，不从 Token 直接估算费用。",
@@ -164,7 +169,7 @@ def csv_data(rows, fields):
 
 def export_report(path, snapshot):
     report = summarize(snapshot)
-    job_fields = ("job_id", "trace_id", "repo", "revision", "mode", "model", "workload", "label", "release", "outcome", "failure",
+    job_fields = ("job_id", "trace_id", "repo", "revision", "mode", "model", "workload", "label", "release", "outcome", "preview_kind", "failure",
                   "invocations", "initial_wait_ms", "active_ms", "incomplete_timing", "trials", "first_trial_pass", "repair_checks", "repair_deployment",
                   "reused_image", "model_calls", "usage_calls")
     span_fields = ("id", "trace_id", "run_id", "parent", "name", "start_ns", "end_ns", "elapsed_ms", "status", "attrs")

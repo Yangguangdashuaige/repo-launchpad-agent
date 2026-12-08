@@ -7,6 +7,7 @@ import time
 from pathlib import Path
 
 from .engine import Engine
+from .public_preview import entry_for
 from .replay import RuntimeFailure
 from .spec import LaunchError, catalog, repo_url, require
 from .store import Store
@@ -18,7 +19,7 @@ def status(job):
     check = job["checkpoint"]
     compact = {"id": job["id"], "stage": job["stage"], "repo": job["payload"]["entry"]["url"],
                "mode": job["payload"]["mode"], "expires_unix": job["expires"]}
-    for key in ("image_id", "preview", "bundle", "attempt", "report"):
+    for key in ("image_id", "preview", "showcase", "preview_kind", "bundle", "attempt", "report"):
         if key in check:
             compact[key] = check[key]
     return compact
@@ -33,7 +34,7 @@ def trace(identity, stage, detail):
 
 
 def parser():
-    cli = argparse.ArgumentParser(prog="launchpad", description="Run, verify and deliver a trial of an approved public repository")
+    cli = argparse.ArgumentParser(prog="launchpad", description="Deliver an evidence-backed preview of a public GitHub repository")
     cli.add_argument("--state-dir", type=Path, default=Path(os.environ.get("LAUNCHPAD_STATE", ".launchpad")))
     cli.add_argument("--catalog", type=Path, help="Use a trusted local catalog of pinned public repositories")
     commands = cli.add_subparsers(dest="command", required=True)
@@ -78,27 +79,26 @@ def main(argv=None):
         if args.command == "launch":
             url = repo_url(args.repository)
             entries = catalog(args.catalog)
-            require(url in entries, "Repository not in the trusted catalog; add a pinned reviewed entry first")
             require(10 <= args.ttl <= 86400, "TTL must be between 10 and 86400 seconds")
             require(len(args.require) <= 1500 and (not args.require or args.mode == "model"),
                     "Free-text acceptance requires --mode model and at most 1500 characters")
             require(not args.trace_label or trace_label(args.trace_label) == args.trace_label, "Invalid experiment label")
-            identity = store.create({"entry": entries[url], "requirement": args.require, "mode": args.mode,
+            identity = store.create({"entry": entry_for(entries, url), "requirement": args.require, "mode": args.mode,
                                      "ttl": args.ttl, "trace_label": args.trace_label})
             trace(identity, "queued", {})
             job = store.read(identity) if args.enqueue else engine.run(identity, pause_after_build=args.pause_after_build)
             output(status(job))
-            return 0 if job["stage"] in {"queued", "delivered", "paused"} else 1
+            return 0 if job["stage"] in {"queued", "delivered", "showcase_ready", "paused"} else 1
         if args.command == "resume":
             job = engine.run(args.id, resume=True)
             output(status(job))
-            return 0 if job["stage"] in {"delivered", "expired"} else 1
+            return 0 if job["stage"] in {"delivered", "showcase_ready", "expired"} else 1
         if args.command == "status":
             output(status(store.read(args.id)))
         if args.command == "events":
             output(store.events(args.id))
         if args.command == "cancel":
-            require(store.read(args.id)["stage"] not in {"delivered", "expired"}, "Use stop for a delivered preview")
+            require(store.read(args.id)["stage"] not in {"delivered", "expired", "showcase_ready"}, "Job already completed")
             store.cancellation(args.id, True)
             output({"id": args.id, "cancel_requested": True})
         if args.command == "stop":

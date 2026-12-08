@@ -9,6 +9,12 @@
     "official_bases": ["node:26-alpine"],
     "ports": [8080, 8081],
     "env_options": {"HTTP_PORT": ["8080", "8081"]},
+    "showcase": {
+      "description": "显示收到的 HTTP 方法、路径、请求头与请求体，适合调试客户端和代理请求。",
+      "steps": ["打开运行入口，查看该次浏览器 GET 请求的结构化回显。", "验收记录中的 POST 由 Launchpad 在复验时执行，浏览器打开链接不会自动发 POST。"],
+      "limits": ["已验收请求回显示例，不代表 HTTPS、所有请求头或所有错误分支都已测试。"],
+      "functional": [["GET", "/", 200], ["POST", "/launchpad", 200]]
+    },
     "checks": [
       {"method": "GET", "path": "/", "status": 200, "contains": "\"method\""},
       {"method": "POST", "path": "/launchpad", "body": {"trial": "replay"}, "status": 200, "contains": "replay"}
@@ -23,6 +29,13 @@
     "build_network": "default",
     "official_bases": ["golang:1-alpine"],
     "ports": [80],
+    "showcase": {
+      "description": "返回当前实例和请求信息。可用来确认请求到达了哪个服务实例。",
+      "steps": ["打开运行入口查看 Hostname 和请求信息，然后点击健康检查查看服务是否回应。"],
+      "limits": ["已验收实例信息与健康端点，没有测试反向代理、负载均衡或外网部署。"],
+      "functional": [["GET", "/", 200], ["GET", "/health", 200]],
+      "actions": [{"path": "/health", "label": "打开健康检查"}]
+    },
     "checks": [
       {"method": "GET", "path": "/", "status": 200, "contains": "Hostname:"},
       {"method": "GET", "path": "/health", "status": 200}
@@ -45,6 +58,11 @@
     "official_bases": ["python:3.12-slim"],
     "runtime_profile": "orca_web",
     "ports": [6768],
+    "showcase": {
+      "description": "Orca 是一个管理 AI 编程会话、Git 工作区和终端的 IDE。这份预览提供它的 Web 客户端入口。",
+      "steps": ["打开运行入口观察 Orca 的连接页面。如果提示配对，这是此预览的边界，请回到此页了解已验收内容。"],
+      "limits": ["已复验首页和同源 JavaScript 文件，未验证客户端执行后的交互。", "没有生成配对链接、导入项目、启动终端或接入 Orca 内部的 AI Agent。"]
+    },
     "checks": [
       {"method": "GET", "path": "/", "status": 200, "contains": "Orca"}
     ]

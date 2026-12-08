@@ -43,6 +43,11 @@ def smoke(project, state):
         result = app.store.read(identity)
         assert result["stage"] == "delivered", app.log.get("1.0", "end")
         checkpoint = result["checkpoint"]
+        assert checkpoint["preview_kind"] == "functional_http"
+        assert Path(checkpoint["showcase"]).is_file()
+        with patch("launchpad.gui.webbrowser.open") as browser:
+            app.preview_btn.invoke()
+            browser.assert_called_once_with(Path(checkpoint["showcase"]).resolve().as_uri())
         address = urlsplit(checkpoint["preview"])
         conn = http.client.HTTPConnection(address.hostname, address.port, timeout=5)
         try:
@@ -60,6 +65,7 @@ def smoke(project, state):
         app.stop_btn.invoke()
         settle(root, app)
         assert app.store.read(identity)["stage"] == "expired", app.log.get("1.0", "end")
+        assert f'href="{checkpoint["preview"]}"' not in Path(checkpoint["showcase"]).read_text(encoding="utf-8")
 
         with patch("launchpad.gui.filedialog.askopenfilename", return_value=str(exported)):
             app.replay_btn.invoke()

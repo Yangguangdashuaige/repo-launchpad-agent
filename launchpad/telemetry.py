@@ -11,7 +11,7 @@ from contextlib import closing, contextmanager
 from pathlib import Path
 
 
-TRACE_VERSION = "0.5.0"
+TRACE_VERSION = "0.6.0"
 _CURRENT = contextvars.ContextVar("launchpad_trace", default=None)
 _LOGGER = logging.getLogger(__name__)
 _WARNED = False
@@ -134,6 +134,11 @@ class TraceDB:
             item["attrs"] = json.loads(item["attrs"])
         return {"schema": 1, "limit": limit, "traces": traces, "spans": spans}
 
+    def pin(self, trace_id, commit):
+        if re.fullmatch(r"[0-9a-f]{40}", commit):
+            with self.db() as conn:
+                conn.execute("UPDATE traces SET revision=? WHERE trace_id=? AND revision='unknown'", (commit, trace_id))
+
 
 class Span:
     def __init__(self, db=None, trace_id=None, run_id=None, parent=None, name="noop", **attrs):
@@ -150,6 +155,13 @@ class Span:
     def result(self, status, **attrs):
         self.status = status
         self.add(**attrs)
+
+    def pin(self, commit):
+        if self.db:
+            try:
+                self.db.pin(self.trace_id, commit)
+            except (OSError, sqlite3.Error):
+                failure_warning()
 
 
 _NOOP = Span()

@@ -9,8 +9,9 @@ import zipfile
 from contextlib import ExitStack
 from pathlib import Path, PurePosixPath, PureWindowsPath
 
-from . import release, replay
+from . import release, replay, showcase
 from .agents import Model
+from .public_preview import PublicRepository
 from .spec import Cancelled, LaunchError, require
 from .telemetry import observe, trace_job
 
@@ -68,7 +69,7 @@ class Engine:
     def run(self, identity, *, resume=False, pause_after_build=False):
         with self.store.lease(identity), ExitStack() as scopes:
             job = self.store.read(identity)
-            if job["stage"] in {"delivered", "expired"} or not resume and job["stage"] != "queued":
+            if job["stage"] in {"delivered", "expired", "showcase_ready"} or not resume and job["stage"] != "queued":
                 return job
             if resume:
                 self.store.cancellation(identity, False)
@@ -88,10 +89,12 @@ class Engine:
             mirror = values.get("LAUNCHPAD_OFFICIAL_IMAGES_FROM_ECR") == "1"
             candidate, delivered = worker / "candidate.zip", worker / "delivery.zip"
             old_attempt = int(memory.get("attempt", 0))
+            public = entry.get("intake") == "public"
             try:
                 stop()
-                for sandbox in (trial, clean):
-                    sandbox.down()
+                if public:
+                    self.run_public(identity, worker, payload, memory, stop, trace)
+                    return self.store.read(identity)
                 source = worker / "source"
                 if not memory.get("source_ready") or not source.is_dir():
                     self.record(identity, "checkout", memory, commit=entry["commit"])
@@ -101,6 +104,9 @@ class Engine:
                     self.record(identity, "source_ready", memory)
                 else:
                     trace.add(checkout_reused=True)
+                # Source evidence should remain available even if Docker is not installed.
+                for sandbox in (trial, clean):
+                    sandbox.down()
                 if memory.get("image_id"):
                     try:
                         trial.docker("image", "inspect", memory["image_id"])
@@ -195,6 +201,11 @@ class Engine:
                           "clean_room": results, "checked_at": time.time()}
                 if "release" in manifest:
                     report["release"] = manifest["release"]
+                runtime = f"http://127.0.0.1:{port}/"
+                with observe("showcase.compose") as view:
+                    presentation = showcase.from_runtime(entry, source, results)
+                    view.add(kind=presentation["kind"])
+                report["preview_kind"] = presentation["kind"]
                 stop()
                 # Publish atomically. Keep the candidate for resume if a process
                 # dies between file publication and the SQLite state transaction.
@@ -206,25 +217,89 @@ class Engine:
                             final_zip.write(chunk)
                     with zipfile.ZipFile(publication, "a", compression=zipfile.ZIP_DEFLATED) as bundle:
                         bundle.writestr("report.json", json.dumps(report, indent=2))
+                        showcase.archive_showcase(bundle, presentation)
                     stop()
                     publication.replace(delivered)
+                    showcase.write(worker / "preview.html", presentation, runtime)
                     publication_trace.add(bytes=delivered.stat().st_size)
-                memory.update(preview=f"http://127.0.0.1:{port}/", bundle=str(delivered), report=report)
+                memory.update(preview=runtime, showcase=str(worker / "preview.html"), preview_kind=presentation["kind"],
+                              bundle=str(delivered), report=report)
                 self.record(identity, "delivered", memory, expires=time.time() + payload["ttl"],
                             preview=memory["preview"], bundle=memory["bundle"], resumed=resume or old_attempt > 0)
                 trace.result("ok", outcome="delivered", repair_deployment=memory.get("deploy_repairs", 0),
-                             repair_checks=memory.get("check_repairs", 0), attempt=memory["attempt"])
+                             repair_checks=memory.get("check_repairs", 0), attempt=memory["attempt"], kind=presentation["kind"])
             except (LaunchError, replay.RuntimeFailure, OSError, ValueError, KeyError, zipfile.BadZipFile, KeyboardInterrupt) as error:
                 stage = "cancelled" if isinstance(error, Cancelled) else "paused" if isinstance(error, KeyboardInterrupt) else "failed"
                 trace.result("error" if stage == "failed" else stage, outcome=stage,
                              phase=self.store.read(identity)["stage"], error_type=type(error).__name__)
+                phase = self.store.read(identity)["stage"]
                 self.record(identity, stage, memory, error=str(error)[-2_500:] or "Interrupted")
-                for sandbox in (trial, clean):
+                for sandbox in () if public else (trial, clean):
                     try:
                         sandbox.down()
                     except replay.RuntimeFailure as cleanup:
                         self.record(identity, stage, memory, cleanup_error=str(cleanup)[-1_000:])
+                if stage == "failed" and not public and (worker / "source").is_dir():
+                    try:
+                        presentation = showcase.from_runtime(entry, worker / "source", memory.get("trial_results", []), failed_phase=phase)
+                        self.publish_showcase(worker, presentation, memory, stop, filename="documentation.zip")
+                    except Cancelled:
+                        self.record(identity, "cancelled", memory, error="Cancelled by user")
+                        trace.result("cancelled", outcome="cancelled")
+                    except (LaunchError, OSError, ValueError, KeyError) as fallback:
+                        self.record(identity, stage, memory, showcase_error=type(fallback).__name__)
+                    else:
+                        self.record(identity, stage, memory, preview_kind="documentation", bundle=memory["bundle"])
+                        trace.add(kind="documentation")
             return self.store.read(identity)
+
+    def run_public(self, identity, worker, payload, memory, stop, trace):
+        entry = payload["entry"]
+        client = PublicRepository(entry["url"])
+        if not memory.get("public_pin"):
+            self.record(identity, "checkout", memory)
+            with observe("source.public_pin") as span:
+                memory["public_pin"] = client.pin(stop)
+                span.add(commit=memory["public_pin"]["commit"])
+            self.record(identity, "source_ready", memory, commit=memory["public_pin"]["commit"])
+        sha = memory["public_pin"]["commit"]
+        trace.pin(sha)
+        trace.add(commit=sha)
+        self.record(identity, "showcase_building", memory)
+        with observe("source.public_evidence") as span:
+            evidence = client.inspect(memory["public_pin"], stop)
+            span.add(response_items=len(evidence["files"]))
+        model = None
+        if payload["mode"] == "model":
+            try:
+                model = Model(self.settings)
+            except LaunchError:
+                pass  # A missing model does not prevent a factual public preview.
+        with observe("showcase.compose") as view:
+            data = showcase.from_public(entry, evidence, model, stop)
+            if payload["requirement"]:
+                data["limits"].append("自定义运行验收要求未执行，因为没有启动仓库服务。")
+            view.add(kind=data["kind"])
+        self.publish_showcase(worker, data, memory, stop)
+        self.record(identity, "showcase_ready", memory, preview_kind=data["kind"], bundle=memory["bundle"])
+        trace.result("ok", outcome="showcase_ready", kind=data["kind"])
+
+    @staticmethod
+    def publish_showcase(worker, data, memory, stop, filename="delivery.zip"):
+        path, bundle = worker / "preview.html", worker / filename
+        partial = bundle.with_suffix(".partial")
+        try:
+            with observe("showcase.publish") as view:
+                with zipfile.ZipFile(partial, "w", compression=zipfile.ZIP_DEFLATED) as archive:
+                    showcase.archive_showcase(archive, data)
+                    archive.writestr("README.txt", "解压后打开 preview.html。此交付不需要安装模型、Python 或 Docker。\n")
+                stop()
+                showcase.write(path, data)
+                partial.replace(bundle)
+                view.add(bytes=bundle.stat().st_size, kind=data["kind"])
+            memory.update(showcase=str(path), preview_kind=data["kind"], bundle=str(bundle))
+        finally:
+            remove_managed(worker, partial)
 
     def checkout(self, entry, worker, stop):
         git_dir, snap, stage, source = (worker / name for name in ("fetch.git", "source.zip", "source.partial", "source"))
@@ -294,7 +369,8 @@ class Engine:
                 bundle.write(img_tar, "image.tar")
                 bundle.write(Path(replay.__file__), "replay.py")
                 bundle.writestr("manifest.json", json.dumps(manifest, indent=2))
-                bundle.writestr("README.txt", "Repo Launchpad trial bundle\n\nOnly execute bundles from sources you trust.\n"
+                bundle.writestr("README.txt", "Repo Launchpad\n\nOpen preview.html for the guide and recorded checks.\n"
+                                "Use Launchpad to replay trusted bundles only.\n"
                                 "Extract replay.py and run: python replay.py delivery.zip\n"
                                 "Requires Python 3.11+ and Docker Desktop/Engine for the original image architecture.\n"
                                 "The image is included. No dependency download or Git checkout is required.\n")
@@ -315,6 +391,9 @@ class Engine:
                 for path in (worker / "source", worker / "candidate.zip", worker / "release-context"):
                     remove_managed(worker, path)
                 memory = job["checkpoint"]
+                if memory.get("showcase"):
+                    with zipfile.ZipFile(memory["bundle"]) as archive:
+                        showcase.write(Path(memory["showcase"]), showcase.read_archive(archive))
                 memory.pop("preview", None)
                 self.record(identity, "expired", memory, bundle=memory["bundle"])
             return True

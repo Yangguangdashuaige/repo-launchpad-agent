@@ -73,6 +73,17 @@ class AutonomousTests(unittest.TestCase):
             self.assertEqual(history[0]["images"]["python"], "original-image")
             self.assertNotIn("unreviewed", captured)
 
+    def test_research_can_read_pinned_files_beyond_displayed_inventory(self):
+        with tempfile.TemporaryDirectory() as folder:
+            source = Path(folder)
+            (source / "tool.py").write_text("example")
+            model = Mock()
+            model.ask.side_effect = [{"read": ["../elsewhere.py"]}, {"read": ["./tool.py"]}, {"done": True}]
+            evidence = {"paths": [], "documents": {}, "listings": {}}
+            result = autonomous.consult(model, "research", "", {}, source, evidence, lambda v: v)
+            self.assertEqual(result, {"done": True})
+            self.assertEqual(evidence["documents"], {"tool.py": "example"})
+
     def test_failure_releases_partially_started_environment(self):
         with tempfile.TemporaryDirectory() as folder:
             rt = DemoRuntime(Path(folder) / "1234567890ab", lambda: None, {})

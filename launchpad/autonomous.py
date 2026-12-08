@@ -1,5 +1,6 @@
 """Discover a demonstration, run a task-specific recipe, and review captured evidence."""
 import base64
+import difflib
 import json
 from pathlib import PurePosixPath
 from typing import TypedDict
@@ -38,10 +39,14 @@ def inspect_source(source):
 
 
 def read_files(source, requested, known):
-    require(isinstance(requested, list) and len(requested) <= 12 and all(
-        isinstance(p, str) and p in known for p in requested), "只可读取固定提交清单中的文件。")
+    require(isinstance(requested, list) and 1 <= len(requested) <= 12 and all(
+        isinstance(p, str) and len(p) <= 500 for p in requested), "read 需要 1–12 个仓库相对文件路径。")
     docs = {}
     for name in requested:
+        name = name.removeprefix("/repo/").removeprefix("./")
+        if name not in known:
+            candidates = difflib.get_close_matches(name, known, n=3)
+            raise LaunchError(f"固定提交没有文件 {name!r}，可选路径 {candidates}。也可直接依据已读取的 documents 作答。")
         path = source / name
         require(path.resolve().is_relative_to(source.resolve()) and not path.is_symlink(), "证据路径无效。")
         with path.open("rb") as stream:
@@ -182,7 +187,9 @@ Try equivalent documented local modes and generated fixtures before declaring an
 
 
 def consult(model, role, prompt, context, source, evidence, validate):
+    known_files = None
     def interpret(value):
+        nonlocal known_files
         if isinstance(value, dict) and "list" in value:
             name = text_field(value["list"], 300)
             path = source / name
@@ -193,10 +200,9 @@ def consult(model, role, prompt, context, source, evidence, validate):
             listing = [p.relative_to(source).as_posix() + ("/" if p.is_dir() else "") for p in children]
             return {"listing": {name: listing}}
         if isinstance(value, dict) and "read" in value:
-            known = set(evidence["paths"])
-            for listing in evidence.get("listings", {}).values():
-                known.update(listing)
-            return {"read": read_files(source, value["read"], known)}
+            if known_files is None:
+                known_files = {p.relative_to(source).as_posix() for p in source.rglob("*") if p.is_file() and not p.is_symlink()}
+            return {"read": read_files(source, value["read"], known_files)}
         return {"answer": validate(value)}
     for _ in range(4):
         reply = ask(model, role, prompt, {**context, **evidence}, interpret)
@@ -206,7 +212,8 @@ def consult(model, role, prompt, context, source, evidence, validate):
             evidence["listings"].update(reply["listing"])
         else:
             evidence["documents"].update(reply["read"])
-    raise LaunchError("已达到本轮仓库文件调研预算。")
+    return ask(model, role, prompt + " The inspection budget is complete. Return your final answer now using the documents already read.",
+               {**context, **evidence}, validate)
 
 
 def recipe_or_condition(value):

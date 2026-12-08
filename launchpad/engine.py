@@ -1,6 +1,7 @@
 """Durable task lifecycle. Task-generated scripts execute only in disposable containers."""
 import hashlib
 import json
+import ntpath
 import os
 import shutil
 import stat
@@ -9,7 +10,7 @@ import zipfile
 from contextlib import ExitStack
 from pathlib import Path, PurePosixPath, PureWindowsPath
 
-from . import core_acceptance, release, replay, showcase
+from . import core_acceptance, release, replay, showcase, snapshots
 from .agents import Model
 from .evidence import capabilities
 from .public_preview import PublicRepository
@@ -33,17 +34,25 @@ def remove_managed(root, child):
         child.unlink()
 
 
-def safe_unpack(archive, destination, *, omit_links=False):
+def safe_unpack(archive, destination, *, omit_links=False, prefix="", stop=lambda: None):
+    reserved = getattr(ntpath, "isreserved", lambda part: PureWindowsPath(part).is_reserved())
     with zipfile.ZipFile(archive) as zf:
         entries = zf.infolist()
         require(len(entries) <= 20_000 and sum(i.file_size for i in entries) <= 150 * 1024 * 1024,
                 "Repository snapshot exceeds the trial size limit")
-        for info in entries:
+        for index, info in enumerate(entries):
+            if index % 64 == 0:
+                stop()
             name = info.orig_filename
+            if prefix:
+                require(name.startswith(prefix), "GitHub ZIP 包含固定仓库目录以外的条目。")
+                name = name[len(prefix):]
+                if not name and info.is_dir():
+                    continue
             path = PurePosixPath(name)
             require(path.parts and not path.is_absolute() and not {"..", ".git"}.intersection(p.lower() for p in path.parts)
                     and "\\" not in name and ":" not in name and "\x00" not in name
-                    and not any(PureWindowsPath(part).is_reserved() or part.endswith((".", " ")) for part in path.parts),
+                    and not any(reserved(part) or part.endswith((".", " ")) for part in path.parts),
                     f"Repository archive contains an unsupported path: {name[:180]}")
             if stat.S_ISLNK(info.external_attr >> 16):
                 if omit_links:
@@ -378,7 +387,7 @@ class Engine:
             with observe("source.public_pin") as span:
                 memory["public_pin"] = client.pin(stop)
                 span.add(commit=memory["public_pin"]["commit"])
-            self.record(identity, "source_ready", memory, commit=memory["public_pin"]["commit"])
+            self.record(identity, "source_pinned", memory, commit=memory["public_pin"]["commit"])
         sha = memory["public_pin"]["commit"]
         trace.pin(sha)
         trace.add(commit=sha)
@@ -422,9 +431,9 @@ class Engine:
                 runtime.cleanup()
             if memory.get("demo_source") != entry["commit"] or not source.is_dir():
                 self.record(identity, "checkout", memory, commit=entry["commit"])
-                self.checkout(entry, worker, stop)
+                route = self.checkout(entry, worker, stop)
                 memory["demo_source"] = entry["commit"]
-                self.record(identity, "source_ready", memory)
+                self.record(identity, "source_ready", memory, route=route)
             def record(stage):
                 scenarios = []
                 for i, goal in enumerate(memory.get("demo_goals", []), 1):
@@ -536,20 +545,18 @@ class Engine:
                 else:
                     stage.replace(source)
                     return
-            replay.command(["git", "init", "--bare", str(git_dir)], cancel=stop)
-            git = ["git", "-C", str(git_dir), "-c", "credential.helper=", "-c", "core.hooksPath=/dev/null",
-                   "-c", "protocol.file.allow=never", "-c", "http.followRedirects=false"]
-            replay.command([*git, "fetch", "--depth=1", "--no-tags", entry["url"] + ".git", entry["commit"]], timeout=150, cancel=stop)
-            actual = replay.command([*git, "rev-parse", "FETCH_HEAD"], cancel=stop)
-            require(actual == entry["commit"], "Fetched commit does not match the trusted catalog")
-            files = []
-            if "release" in entry:
-                listing = replay.command([*git, "ls-tree", "-r", "--name-only", actual, "--", *release.ORCA_DOCS], cancel=stop)
-                files = [path for path in listing.splitlines() if path in release.ORCA_DOCS]
-                require(bool(files), "发布版本缺少可供调研的项目文档。")
-            replay.command([*git, "archive", "--format=zip", f"--output={snap}", actual, *(["--", *files] if files else [])], cancel=stop)
             stage.mkdir()
-            safe_unpack(snap, stage, omit_links=entry.get("intake") == "public")
+            if entry.get("intake") == "public":
+                def clear_stage():
+                    remove_managed(worker, stage)
+                    stage.mkdir()
+                with observe("source.acquire") as span:
+                    route = snapshots.acquire(entry, self.store.root, git_dir, snap, stage, stop, safe_unpack, clear_stage)
+                    span.add(route=route)
+            else:
+                snapshots.git_archive(entry, git_dir, snap, stop)
+                safe_unpack(snap, stage)
+                route = "git"
             require(stage.resolve().is_relative_to(worker.resolve()) and source.resolve().is_relative_to(worker.resolve()),
                     "Checkout paths escaped workspace")
             for attempt in range(6):
@@ -564,6 +571,7 @@ class Engine:
             if cache:
                 shutil.copyfile(snap, cached)
                 cached.replace(cache)
+            return route
         finally:
             for path in (git_dir, snap, stage, cached):
                 remove_managed(worker, path)

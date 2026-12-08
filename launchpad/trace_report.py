@@ -12,6 +12,7 @@ from statistics import median
 STAGES = {"source.checkout", "source.release", "sandbox.build", "graph.research", "graph.plan_deploy", "graph.design_checks",
           "graph.verify_app", "graph.diagnose", "graph.repair_deploy", "graph.repair_checks",
           "bundle.pack", "bundle.clean_room", "bundle.publish", "source.public_pin", "source.public_evidence",
+          "source.acquire", "source.github_archive",
           "showcase.compose", "showcase.curation", "showcase.publish", "showcase.web_assets",
           "core.discover", "core.plan", "core.step", "core.environment",
           "graph.core_execute", "graph.core_review", "agent.core_acceptance", "graph.demo_discovery",

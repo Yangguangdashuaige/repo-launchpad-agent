@@ -31,6 +31,7 @@ from .telemetry import observe, trace_job, trace_label
 PROJECT_DIR = Path(__file__).resolve().parent.parent
 MODES = {"规则模式（无需模型）": "policy", "模型模式（多 Agent）": "model"}
 STAGES = {
+    "source_pinned": "已固定仓库提交",
     "demo_ready": "核心效果已验收 · 离线预览",
     "queued": "已排队", "checkout": "获取仓库", "source_ready": "源码已就绪", "building": "构建镜像",
     "built": "构建完成", "paused": "已暂停", "image_reused": "复用已有镜像", "acceptance_plan": "制定验收项",

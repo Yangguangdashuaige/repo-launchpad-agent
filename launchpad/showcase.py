@@ -1,4 +1,5 @@
 """Render a portable preview from bounded facts, never from executable model output."""
+import base64
 import html
 import json
 import re
@@ -11,6 +12,8 @@ from .telemetry import observe
 
 
 KINDS = {
+    "verified_demo": "已验收 · 离线演示",
+    "demo_report": "阶段报告 · 验收未完成",
     "functional_http": "可操作 · HTTP 功能",
     "runtime_entry": "运行入口 · 功能未验收",
     "static_site": "静态页面 · 脚本未运行",
@@ -181,6 +184,63 @@ def from_runtime(entry, source, results, *, failed_phase="", waiting=False):
                                          for r in results], "actions": actions, "files": [], "entry_path": "README.md" if blocks else ""}
 
 
+def from_demo(entry, memory):
+    cards = []
+    for i, goal in enumerate(memory.get("demo_goals", []), 1):
+        result = memory.get("demo_results", {}).get(str(i), {})
+        attempts = result.get("attempts", [])
+        last = attempts[-1] if attempts else {}
+        cards.append({"title": goal["title"], "kind": goal["kind"], "expect": goal["expect"],
+                      "source": goal["source"], "quote": goal["quote"], "input": goal["input"],
+                      "requests": goal.get("requests", []), "port": goal.get("port"),
+                      "checks": goal["checks"], "status": result.get("status", "pending"),
+                      "reason": result.get("reason") or last.get("reason", ""),
+                      "observed": last.get("observed", []), "images": last.get("images", {}),
+                      "recipe": last.get("recipe"), "attempts": len(attempts) +
+                      sum(len(batch) for batch in result.get("previous_rounds", []))})
+    return {"schema": 1, "repo": entry["url"], "commit": entry["commit"], "name": entry["name"],
+            "kind": "verified_demo" if memory["core_status"] == "passed" else "demo_report",
+            "description": memory["public_pin"].get("description", ""), "demos": cards,
+            "limits": [r["instruction"] for r in memory.get("missing", [])], "checks": [], "files": [],
+            "steps": [], "actions": [], "blocks": [], "fragment": ""}
+
+
+def render_demos(data, source_url, runtime):
+    states = {"passed": "验收通过", "blocked": "等待样例", "unsupported": "当前环境缺少能力",
+              "exhausted": "返工未通过", "pending": "待执行"}
+    chunks = []
+    offered = False
+    for card in data["demos"]:
+        chunks.append(f'<section><h2>{esc(card["title"])}</h2><p>{esc(card["expect"])}</p>')
+        if runtime and not offered and card["status"] == "passed":
+            path = next((r["path"] for r in card["requests"] if r["method"] == "GET" and local_asset_path(r["path"])), None)
+            if path:
+                chunks.append(f'<p><a class="button" href="{esc(runtime.rstrip("/") + path)}" target="_blank" rel="noopener noreferrer">在本机体验</a></p>')
+                offered = True
+        if card["input"]:
+            chunks.append(f'<h3>演示输入</h3><pre>{esc(card["input"])}</pre>')
+        for i, obs in enumerate(card["observed"]):
+            if i < len(card["requests"]):
+                req = card["requests"][i]
+                chunks.append(f'<h3>{esc(req["method"])} {esc(req["path"])} · HTTP {esc(obs["status"])}</h3>')
+                if req.get("body"):
+                    chunks.append(f'<pre>{esc(req["body"])}</pre>')
+            caption = "实际输出（节选）" if obs.get("excerpt") else "实际输出"
+            chunks.append(f'<h3>{caption}</h3><pre>{esc(obs["output"])}</pre>')
+            if card["kind"] == "png" and re.fullmatch(r"[A-Za-z0-9+/=]{1,98304}", obs.get("png", "")):
+                chunks.append(f'<img alt="{esc(card["title"])}" style="max-width:100%;height:auto" src="data:image/png;base64,{obs["png"]}">')
+                if obs.get("verification"):
+                    chunks.append(f'<h3>独立读取结果</h3><pre>{esc(obs["verification"]["observed"])}</pre>')
+        chunks.append(f'<p><strong>{esc(states.get(card["status"], "待执行"))}</strong> · '
+                      f'{esc(card["reason"])}</p><details><summary>验收依据及尝试次数（{esc(card["attempts"])}）</summary>'
+                      f'<pre>{esc(json.dumps(card["checks"], ensure_ascii=False, indent=2))}</pre>'
+                      f'<blockquote>{esc(card.get("quote", ""))}</blockquote>'
+                      f'<a href="{esc(source_url(card["source"]))}">{esc(card["source"])}</a></details></section>')
+    if data["limits"]:
+        chunks.append("<section><h2>运行条件</h2>" + "".join(f"<p>{esc(v)}</p>" for v in data["limits"]) + "</section>")
+    return "".join(chunks)
+
+
 def render(data, runtime=None):
     url = repo_url(data["repo"])
     kind, sha = data["kind"], data["commit"]
@@ -218,15 +278,17 @@ def render(data, runtime=None):
     source_link = f'<p><a href="{esc(source_url(entry))}" target="_blank" rel="noopener noreferrer">查看固定版本的 {esc(entry)}</a></p>' if entry else ""
     files = ("<details><summary>仓库根目录</summary>" + items(data["files"]) + "</details>") if data["files"] else ""
     acceptance = render_acceptance(data.get("acceptance"), source_url)
+    body = render_demos(data, source_url, runtime if valid_runtime else None) if "demos" in data else f"""
+<section><h2>你可以怎么试</h2>{items(data['steps'])}{actions}</section>
+<section><h2>实际验收与范围</h2>{'<ul>' + checks + '</ul>' if checks else '<p>没有运行时功能验收记录。</p>'}{items(data['limits'])}</section>
+{acceptance}<section><h2>仓库证据</h2>{source_link}{blocks or '<p>没有取得可展示的 README 摘录。</p>'}{files}</section>"""
     return f"""<!doctype html><html lang="zh-CN"><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
-<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; frame-src 'self'; base-uri 'none'; form-action 'none'">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; img-src data:; frame-src 'self'; base-uri 'none'; form-action 'none'">
 <meta name="referrer" content="no-referrer"><title>{esc(data['name'])} · Launchpad</title><style>{STYLES}</style>
 <main><header><span class="badge">{KINDS[kind]}</span><h1>{esc(data['name'])}</h1><p>{esc(data['description'])}</p>
 <p>{project}</p><a href="{url}/tree/{sha}" target="_blank" rel="noopener noreferrer">GitHub · <code>{sha[:12]}</code></a></header>
-<section><h2>你可以怎么试</h2>{items(data['steps'])}{actions}</section>
-<section><h2>实际验收与范围</h2>{'<ul>' + checks + '</ul>' if checks else '<p>没有运行时功能验收记录。</p>'}{items(data['limits'])}</section>
-{acceptance}<section><h2>仓库证据</h2>{source_link}{blocks or '<p>没有取得可展示的 README 摘录。</p>'}{files}</section></main></html>"""
+{body}</main></html>"""
 
 
 def render_acceptance(data, source_url):
@@ -275,6 +337,18 @@ def archive_showcase(archive, data):
     require(len(payload) <= MAX_ARTIFACT, "展示数据超过交付上限。")
     archive.writestr("showcase.json", payload)
     archive.writestr("preview.html", render(data))
+    if "demos" in data:
+        archive.writestr("acceptance.json", json.dumps(data["demos"], ensure_ascii=False, indent=2))
+        for i, card in enumerate(data["demos"], 1):
+            if card["status"] == "passed":
+                if card.get("recipe"):
+                    archive.writestr(f"recipes/{i}/run.sh", card["recipe"]["script"].encode("utf-8"))
+                    archive.writestr(f"recipes/{i}/sample.txt", card["input"].encode("utf-8"))
+                for j, observation in enumerate(card["observed"], 1):
+                    if "png" in observation:
+                        archive.writestr(f"results/{i}-{j}.png", base64.b64decode(observation["png"], validate=True))
+                    else:
+                        archive.writestr(f"results/{i}-{j}.txt", observation["output"].encode("utf-8"))
     if "acceptance" in data:
         archive.writestr("acceptance.json", json.dumps(data["acceptance"], ensure_ascii=False, indent=2))
 

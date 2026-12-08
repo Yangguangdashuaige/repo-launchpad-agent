@@ -91,17 +91,17 @@ def main(argv=None):
             trace(identity, "queued", {})
             job = store.read(identity) if args.enqueue else engine.run(identity, pause_after_build=args.pause_after_build)
             output(status(job))
-            return 0 if job["stage"] in {"queued", "delivered", "showcase_ready", "paused", "waiting_input"} else 1
+            return 0 if job["stage"] in {"queued", "delivered", "demo_ready", "showcase_ready", "paused", "waiting_input"} else 1
         if args.command == "resume":
             job = engine.run(args.id, resume=True)
             output(status(job))
-            return 0 if job["stage"] in {"delivered", "showcase_ready", "expired", "waiting_input"} else 1
+            return 0 if job["stage"] in {"delivered", "demo_ready", "showcase_ready", "expired", "waiting_input"} else 1
         if args.command == "status":
             output(status(store.read(args.id)))
         if args.command == "events":
             output(store.events(args.id))
         if args.command == "cancel":
-            require(store.read(args.id)["stage"] not in {"delivered", "expired", "showcase_ready"}, "Job already completed")
+            require(store.read(args.id)["stage"] not in {"delivered", "demo_ready", "expired", "showcase_ready"}, "Job already completed")
             if not engine.abandon_pending(args.id):
                 store.cancellation(args.id, True)
             output({"id": args.id, "cancel_requested": True})

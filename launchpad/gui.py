@@ -31,6 +31,7 @@ from .telemetry import observe, trace_job, trace_label
 PROJECT_DIR = Path(__file__).resolve().parent.parent
 MODES = {"规则模式（无需模型）": "policy", "模型模式（多 Agent）": "model"}
 STAGES = {
+    "demo_ready": "核心效果已验收 · 离线预览",
     "queued": "已排队", "checkout": "获取仓库", "source_ready": "源码已就绪", "building": "构建镜像",
     "built": "构建完成", "paused": "已暂停", "image_reused": "复用已有镜像", "acceptance_plan": "制定验收项",
     "deployment_plan": "生成部署方案", "trial": "试跑与验收", "trial_passed": "试跑通过", "rejected": "验收未通过",
@@ -251,7 +252,10 @@ class LaunchpadWindow:
         stage = job["stage"] if job else None
         idle = not self.busy and not self.closing
         self.resume_btn.configure(text="补齐后继续" if stage == "waiting_input" else "恢复任务")
-        for widget, active in ((self.start_btn, idle), (self.resume_btn, idle and stage not in {None, "delivered", "expired", "showcase_ready"}),
+        legacy_public = (job and stage == "showcase_ready" and job["payload"]["mode"] == "model"
+                         and job["payload"]["entry"].get("intake") == "public")
+        resumable = legacy_public or stage not in {None, "demo_ready", "delivered", "expired", "showcase_ready"}
+        for widget, active in ((self.start_btn, idle), (self.resume_btn, idle and resumable),
                                (self.cancel_btn, bool(self.running_job) or idle and stage == "waiting_input"), (self.stop_btn, idle and stage == "delivered"),
                                (self.preview_btn, bool(job and (job["checkpoint"].get("showcase") or stage == "delivered"))),
                                (self.save_btn, idle and job and job["checkpoint"].get("bundle")), (self.replay_btn, idle),
@@ -325,7 +329,23 @@ class LaunchpadWindow:
         identity = self.selected
         try:
             settings = load_env(self.env)
-            payload = self.store.read(identity)["payload"]
+            job = self.store.read(identity)
+            payload = job["payload"]
+            for item in job["checkpoint"].get("missing", []):
+                if item["code"] != "demo_sample":
+                    continue
+                key = item["scenario"]
+                target = self.store.work(identity) / ("demo-input-" + key) / "user.txt"
+                if target.is_file():
+                    continue
+                path = filedialog.askopenfilename(parent=self.root, title=f"场景 {key} · 选择可用于公开演示的 UTF-8 文本样例")
+                if not path:
+                    return
+                with Path(path).open("rb") as file:
+                    sample = file.read(16385)
+                require(0 < len(sample) <= 16384, "演示样例应为 1 至 16384 字节的 UTF-8 文本。")
+                sample.decode("utf-8")
+                target.write_bytes(sample)
             if payload["mode"] == "model" and not payload.get("core_acceptance") and payload["entry"].get("intake") != "public":
                 Model(settings)
             self.perform("恢复任务", lambda: Engine(self.store, settings=settings).run(identity, resume=True), identity)

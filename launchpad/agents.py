@@ -38,6 +38,7 @@ class Model:
         self.url = values.get("LAUNCHPAD_MODEL_URL", "")
         self.name = values.get("LAUNCHPAD_MODEL", "")
         self.key = values.get("LAUNCHPAD_MODEL_KEY", "")
+        self.timeout = 45
         try:
             parts = urlsplit(self.url)
             valid = (not parts.username and not parts.password and not parts.fragment and
@@ -67,7 +68,7 @@ class Model:
             headers["Authorization"] = f"Bearer {self.key}"
         request = urllib.request.Request(self.url, data=data, headers=headers)
         try:
-            with urllib.request.build_opener(NoRedirect()).open(request, timeout=45) as response:
+            with urllib.request.build_opener(NoRedirect()).open(request, timeout=self.timeout) as response:
                 call.add(http_status=response.getcode())
                 raw = response.read(256_001)
                 if len(raw) > 256_000:

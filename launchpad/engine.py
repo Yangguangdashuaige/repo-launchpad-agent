@@ -1,4 +1,4 @@
-"""Durable stage machine. Model output can never become a shell command."""
+"""Durable task lifecycle. Task-generated scripts execute only in disposable containers."""
 import hashlib
 import json
 import os
@@ -33,7 +33,7 @@ def remove_managed(root, child):
         child.unlink()
 
 
-def safe_unpack(archive, destination):
+def safe_unpack(archive, destination, *, omit_links=False):
     with zipfile.ZipFile(archive) as zf:
         entries = zf.infolist()
         require(len(entries) <= 20_000 and sum(i.file_size for i in entries) <= 150 * 1024 * 1024,
@@ -43,9 +43,12 @@ def safe_unpack(archive, destination):
             path = PurePosixPath(name)
             require(path.parts and not path.is_absolute() and not {"..", ".git"}.intersection(p.lower() for p in path.parts)
                     and "\\" not in name and ":" not in name and "\x00" not in name
-                    and not any(PureWindowsPath(part).is_reserved() or part.endswith((".", " ")) for part in path.parts)
-                    and not stat.S_ISLNK(info.external_attr >> 16),
-                    "Repository archive contains an unsupported path or symlink")
+                    and not any(PureWindowsPath(part).is_reserved() or part.endswith((".", " ")) for part in path.parts),
+                    f"Repository archive contains an unsupported path: {name[:180]}")
+            if stat.S_ISLNK(info.external_attr >> 16):
+                if omit_links:
+                    continue
+                raise LaunchError("Repository archive contains an unsupported symlink")
             target = destination.joinpath(*path.parts)
             require(target.resolve().is_relative_to(destination.resolve()), "Repository path escapes workspace")
             if info.is_dir():
@@ -70,12 +73,20 @@ class Engine:
     def run(self, identity, *, resume=False, pause_after_build=False):
         with self.store.lease(identity), ExitStack() as scopes:
             job = self.store.read(identity)
-            if job["stage"] in {"delivered", "expired", "showcase_ready"} or not resume and job["stage"] != "queued":
+            legacy_public = (resume and job["stage"] == "showcase_ready" and job["payload"]["mode"] == "model"
+                             and job["payload"]["entry"].get("intake") == "public")
+            if (job["stage"] in {"delivered", "expired", "showcase_ready", "demo_ready"} and not legacy_public
+                    or not resume and job["stage"] != "queued"):
                 return job
             if resume:
                 self.store.cancellation(identity, False)
             trace = scopes.enter_context(trace_job(self.store.root, job, resumed=resume))
             memory = job["checkpoint"]
+            if resume and job["stage"] == "failed":
+                for row in memory.get("demo_results", {}).values():
+                    if row.get("status") in {"exhausted", "unsupported"} and row["attempts"]:
+                        row.setdefault("previous_rounds", []).append(row["attempts"])
+                        row.update(attempts=[], status="pending")
             worker = self.store.work(identity)
             payload, entry = job["payload"], job["payload"]["entry"]
 
@@ -371,38 +382,114 @@ class Engine:
         sha = memory["public_pin"]["commit"]
         trace.pin(sha)
         trace.add(commit=sha)
+        if payload["mode"] == "model":
+            self.run_demo(identity, worker, payload, memory, stop, trace)
+            return
         self.record(identity, "showcase_building", memory)
         with observe("source.public_evidence") as span:
             evidence = client.inspect(memory["public_pin"], stop)
             span.add(response_items=len(evidence["files"]))
-        model = None
-        if payload["mode"] == "model":
-            try:
-                model = Model(self.settings)
-            except LaunchError:
-                pass  # A missing model does not prevent a factual public preview.
         with observe("showcase.compose") as view:
-            data = showcase.from_public(entry, evidence, model, stop)
+            data = showcase.from_public(entry, evidence, None, stop)
             if payload["requirement"]:
                 data["limits"].append("自定义运行验收要求未执行，因为没有启动仓库服务。")
             view.add(kind=data["kind"])
-        if payload.get("core_acceptance") and model and evidence.get("readme"):
-            path, body = evidence["readme"]
-            quotes = {f"{block['path']}:{block['line']}": block["text"] for block in showcase.document_blocks(path, body)}
-            try:
-                memory["core_plan"] = core_acceptance.design(model, quotes, payload["requirement"])
-                memory["core_results"] = core_acceptance.evaluate(
-                    memory["core_plan"], [], None, None, None, entry, {}, stop, lambda _: None)
-                memory["core_status"] = core_acceptance.verdict(memory["core_plan"], memory["core_results"])
-            except LaunchError as error:
-                if isinstance(error, Cancelled):
-                    raise
-                memory["core_plan"], memory["core_status"] = None, "unknown"
-                memory["core_plan_error"] = "未获得可复核的核心验收计划，仍交付真实仓库材料。"
-            self.attach_core(data, memory)
         self.publish_showcase(worker, data, memory, stop)
         self.record(identity, "showcase_ready", memory, preview_kind=data["kind"], bundle=memory["bundle"])
         trace.result("ok", outcome="showcase_ready", kind=data["kind"], core_state=memory.get("core_status"))
+
+    def run_demo(self, identity, worker, payload, memory, stop, trace):
+        from . import autonomous
+        from .demo_runtime import DemoRuntime
+        entry = {**payload["entry"], "commit": memory["public_pin"]["commit"]}
+        source = worker / "source"
+        settings = os.environ if self.settings is None else self.settings
+        runtime = DemoRuntime(worker, stop, settings)
+        missing = []
+        diagnostic = ""
+        try:
+            try:
+                model = Model(settings)
+                model.timeout = 90  # Generating and reviewing disposable programs can take longer than a settings probe.
+            except LaunchError:
+                raise core_acceptance.MissingInputs("model_configuration") from None
+            trace.add(model=model.name)
+            try:
+                runtime.docker("version", "--format", "{{.Server.Version}}", timeout=10)
+            except replay.RuntimeFailure:
+                raise core_acceptance.MissingInputs("docker_available") from None
+            if memory.get("demo_results"):
+                runtime.cleanup()
+            if memory.get("demo_source") != entry["commit"] or not source.is_dir():
+                self.record(identity, "checkout", memory, commit=entry["commit"])
+                self.checkout(entry, worker, stop)
+                memory["demo_source"] = entry["commit"]
+                self.record(identity, "source_ready", memory)
+            def record(stage):
+                scenarios = []
+                for i, goal in enumerate(memory.get("demo_goals", []), 1):
+                    result = memory.get("demo_results", {}).get(str(i), {})
+                    attempts = result.get("attempts", [])
+                    detail = {"id": i, "title": goal["title"], "source": goal["source"],
+                              "state": result.get("status", "review" if result.get("unreviewed") else "planned"),
+                              "attempts": len(attempts)}
+                    if attempts:
+                        detail["last_result"] = attempts[-1]["reason"][-500:]
+                    scenarios.append(detail)
+                self.record(identity, stage, memory, scenarios=scenarios)
+            autonomous.run(model, runtime, worker, payload["requirement"], memory, record, stop)
+        except autonomous.ProviderUnavailable as exc:
+            missing.append({"code": "model_connection", "instruction": str(exc) + "。恢复后沿用已保存的验收结果。"})
+        except core_acceptance.MissingInputs as exc:
+            missing.extend({"code": code, "instruction": core_acceptance.PRECONDITIONS[code]} for code in exc.codes)
+        except Cancelled:
+            raise
+        except (LaunchError, replay.RuntimeFailure, OSError) as exc:
+            diagnostic = str(exc)[-1200:]
+        rows = memory.get("demo_results", {})
+        for key, row in rows.items():
+            if row.get("status") == "blocked":
+                missing.append({"code": "demo_sample", "scenario": key, "instruction": row["reason"]})
+        memory["missing"] = missing
+        passed = sum(r.get("status") == "passed" for r in rows.values())
+        done = not diagnostic and not missing and bool(passed) and passed == len(memory.get("demo_goals", []))
+        stage = "waiting_input" if missing else "demo_ready" if done else "failed"
+        memory["core_status"] = "blocked" if missing else "passed" if done else "incomplete"
+        data = showcase.from_demo(entry, memory)
+        if diagnostic:
+            data["limits"].append(diagnostic)
+        self.publish_showcase(worker, data, memory, stop)
+        if stage == "demo_ready":
+            for i, goal in enumerate(memory["demo_goals"], 1):
+                if goal["kind"] != "http" or not any(r["method"] == "GET" for r in goal["requests"]):
+                    continue
+                attempt = rows[str(i)]["attempts"][-1]
+                fixture = worker / f"demo-input-{i}"
+                (fixture / "run.sh").write_bytes(attempt["recipe"]["script"].replace("\r\n", "\n").encode())
+                ttl = int(payload["ttl"])
+                try:
+                    with observe("demo.live_preview"):
+                        url = runtime.live(attempt["recipe"], goal, source, fixture, ttl, autonomous.assertions)
+                except Cancelled:
+                    raise
+                except (replay.RuntimeFailure, LaunchError, OSError) as exc:
+                    data["limits"].append("本机交互入口启动失败，已保存实际运行结果。" + str(exc)[-500:])
+                    self.publish_showcase(worker, data, memory, stop)
+                    break
+                try:
+                    stop()
+                    memory["preview"] = url
+                    showcase.write(worker / "preview.html", data, url)
+                    self.store.update(identity, "delivered", memory, expires=time.time() + ttl,
+                                      preview_kind=data["kind"], passed=passed)
+                except BaseException:
+                    runtime.cleanup()
+                    raise
+                trace.result("ok", outcome="delivered", kind=data["kind"], core_state="passed", passed_checks=passed)
+                return
+        self.record(identity, stage, memory, passed=passed, conditions=missing, preview_kind=data["kind"])
+        trace.result("ok" if done else "paused" if missing else "error", outcome=stage, kind=data["kind"],
+                     core_state=memory["core_status"], passed_checks=passed)
 
     def abandon_pending(self, identity):
         with self.store.lease(identity):
@@ -462,10 +549,18 @@ class Engine:
                 require(bool(files), "发布版本缺少可供调研的项目文档。")
             replay.command([*git, "archive", "--format=zip", f"--output={snap}", actual, *(["--", *files] if files else [])], cancel=stop)
             stage.mkdir()
-            safe_unpack(snap, stage)
+            safe_unpack(snap, stage, omit_links=entry.get("intake") == "public")
             require(stage.resolve().is_relative_to(worker.resolve()) and source.resolve().is_relative_to(worker.resolve()),
                     "Checkout paths escaped workspace")
-            stage.replace(source)
+            for attempt in range(6):
+                try:
+                    stage.replace(source)
+                    break
+                except PermissionError:
+                    if os.name != "nt" or attempt == 5:
+                        raise
+                    stop()
+                    time.sleep(.25 * (attempt + 1))
             if cache:
                 shutil.copyfile(snap, cached)
                 cached.replace(cache)
@@ -514,8 +609,12 @@ class Engine:
             if job["stage"] != "delivered" or not force and job["expires"] > time.time():
                 return False
             with trace_job(self.store.root, job, "preview.reclaim", trigger="manual" if force else "ttl"):
-                replay.Sandbox(f"launchpad-{identity}-clean").down()
                 worker = self.store.work(identity)
+                if job["checkpoint"].get("demo_goals"):
+                    from .demo_runtime import DemoRuntime
+                    DemoRuntime(worker, lambda: None, {}).cleanup()
+                else:
+                    replay.Sandbox(f"launchpad-{identity}-clean").down()
                 for path in (worker / "source", worker / "candidate.zip", worker / "release-context"):
                     remove_managed(worker, path)
                 memory = job["checkpoint"]

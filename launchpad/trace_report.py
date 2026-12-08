@@ -14,8 +14,9 @@ STAGES = {"source.checkout", "source.release", "sandbox.build", "graph.research"
           "bundle.pack", "bundle.clean_room", "bundle.publish", "source.public_pin", "source.public_evidence",
           "showcase.compose", "showcase.curation", "showcase.publish", "showcase.web_assets",
           "core.discover", "core.plan", "core.step", "core.environment",
-          "graph.core_execute", "graph.core_review", "agent.core_acceptance"}
-RESOLVED = {"delivered", "failed", "showcase_ready"}
+          "graph.core_execute", "graph.core_review", "agent.core_acceptance", "graph.demo_discovery",
+          "graph.demo_recipe", "graph.demo_execute", "graph.demo_review", "graph.demo_blocker_review", "demo.live_preview"}
+RESOLVED = {"delivered", "demo_ready", "failed", "showcase_ready"}
 
 
 def percent(count, total):
@@ -55,6 +56,7 @@ def summarize(snapshot):
             continue
         tail = invocations[-1]
         trial = [s for s in items if s["name"] == "graph.verify_app" and s["status"] in {"ok", "error"}]
+        demo_reviews = [s for s in items if s["name"] == "graph.demo_review" and s["attrs"].get("outcome")]
         repaired = [s for s in items if s["name"] in {"graph.repair_checks", "graph.repair_deploy"}
                     and s["status"] == "ok" and s["attrs"].get("route") == "verify"]
         model_calls = [s for s in items if s["name"] == "model.chat" and s["status"] in {"ok", "error"}]
@@ -74,12 +76,19 @@ def summarize(snapshot):
                "core_state": tail["attrs"].get("core_state", ""),
                "release": tail["attrs"].get("revision", "unknown"), "failure": reason, "model": model_name,
                "invocations": len(invocations),
+               "sample_requests": sum(s["name"] == "graph.demo_blocker_review" and
+                                      s["attrs"].get("outcome") == "sample_required" for s in items),
+               "alternatives_found": sum(s["name"] == "graph.demo_blocker_review" and
+                                         s["attrs"].get("outcome") == "alternative_found" for s in items),
                "initial_wait_ms": round(max(0, invocations[0]["start_ns"] - trace["created_ns"]) / 1e6, 1),
                "active_ms": round(sum(s["elapsed_ms"] or 0 for s in invocations), 1),
                "incomplete_timing": any(s["elapsed_ms"] is None for s in invocations),
-               "trials": len(trial), "first_trial_pass": trial[0]["status"] == "ok" if trial else None,
+               "trials": len(trial) + len(demo_reviews),
+               "first_trial_pass": (trial[0]["status"] == "ok" if trial else
+                                    demo_reviews[0]["attrs"]["outcome"] == "passed" if demo_reviews else None),
                "repair_checks": sum(s["name"] == "graph.repair_checks" for s in repaired),
-               "repair_deployment": sum(s["name"] == "graph.repair_deploy" for s in repaired),
+               "repair_deployment": sum(s["name"] == "graph.repair_deploy" for s in repaired) +
+                                    sum(s["attrs"].get("attempt", 0) > 1 for s in demo_reviews),
                "reused_image": any(s["attrs"].get("reused_image") is True for s in invocations),
                "model_calls": len(model_calls), "usage_calls": sum(s["attrs"].get("provided_usage") is True for s in model_calls)}
         runs.append(run)
@@ -89,15 +98,17 @@ def summarize(snapshot):
         terminal = [r for r in entries if r["outcome"] in RESOLVED]
         tried = [r for r in terminal if r["first_trial_pass"] is not None]
         repaired = [r for r in terminal if r["repair_checks"] or r["repair_deployment"]]
-        delivered = [r for r in terminal if r["outcome"] == "delivered"]
+        delivered = [r for r in terminal if r["outcome"] in {"delivered", "demo_ready"}]
         kinds = Counter(r["preview_kind"] for r in terminal if r["preview_kind"] != "unknown")
         return {"jobs": len(entries), "outcomes": dict(Counter(r["outcome"] for r in entries)),
                 "resolved": len(terminal), "delivered": len(delivered), "first_trial_n": len(tried),
                 "preview_kinds": dict(kinds), "preview_delivered": len(delivered) + kinds["documentation"] + kinds["static_site"],
                 "core_states": dict(Counter(r["core_state"] for r in entries if r["core_state"])),
                 "waiting_input": sum(r["outcome"] == "waiting_input" for r in entries),
+                "sample_requests": sum(r["sample_requests"] for r in entries),
+                "alternatives_found": sum(r["alternatives_found"] for r in entries),
                 "first_trial_pass": sum(r["first_trial_pass"] for r in tried), "reworked": len(repaired),
-                "reworked_delivered": sum(r["outcome"] == "delivered" for r in repaired),
+                "reworked_delivered": sum(r["outcome"] in {"delivered", "demo_ready"} for r in repaired),
                 "image_reuse": sum(r["reused_image"] for r in entries),
                 "initial_wait": timing(r["initial_wait_ms"] for r in entries),
                 "time": timing(r["active_ms"] for r in delivered if not r["incomplete_timing"])}
@@ -126,6 +137,8 @@ def markdown(summary):
     lines = ["# Repo Launchpad 效果总结", "", f"- 已观测任务 {numbers['jobs']} 个，完成态 {numbers['resolved']} 个。",
              f"- 展示交付率 {percent(numbers['preview_delivered'], numbers['resolved'])}，其中运行交付 {percent(numbers['delivered'], numbers['resolved'])}。",
              f"- 核心验收通过 {numbers['core_states'].get('passed', 0)}，等待补齐条件 {numbers['waiting_input']}。等待不算失败。",
+             f"- 陌生仓库已验证演示 {numbers['preview_kinds'].get('verified_demo', 0)}，未完成的演示报告 {numbers['preview_kinds'].get('demo_report', 0)}。",
+             f"- 阻塞复核发现可继续尝试的办法 {numbers['alternatives_found']} 次，确认需要补充样例 {numbers['sample_requests']} 次。",
              f"- 新分级：HTTP 功能 {numbers['preview_kinds'].get('functional_http', 0)}，运行入口 {numbers['preview_kinds'].get('runtime_entry', 0)}，静态页面 {numbers['preview_kinds'].get('static_site', 0)}，文档导览 {numbers['preview_kinds'].get('documentation', 0)}。",
              f"- 首轮验收通过率 {percent(numbers['first_trial_pass'], numbers['first_trial_n'])}。",
              f"- 返工后交付 {percent(numbers['reworked_delivered'], numbers['reworked'])}，已有镜像复用 {numbers['image_reuse']} 个任务。",

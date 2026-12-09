@@ -416,9 +416,20 @@ class Engine:
         runtime = DemoRuntime(worker, stop, settings)
         missing = []
         diagnostic = ""
+        transient = False
+        def retry_notice(step, attempt, reason):
+            seconds = 2 ** attempt
+            memory["retry_notice"] = {"step": step, "attempt": attempt, "seconds": seconds, "reason": reason[-350:]}
+            self.record(identity, "retrying", memory, **memory["retry_notice"])
+            until = time.monotonic() + seconds
+            while time.monotonic() < until:
+                stop()
+                time.sleep(min(.25, max(0, until - time.monotonic())))
+        runtime.on_retry = retry_notice
         try:
             try:
                 model = Model(settings)
+                model.on_retry = retry_notice
                 model.timeout = 90  # Generating and reviewing disposable programs can take longer than a settings probe.
             except LaunchError:
                 raise core_acceptance.MissingInputs("model_configuration") from None
@@ -448,8 +459,12 @@ class Engine:
                     if result.get("status") == "exhausted" and result.get("unreviewed"):
                         detail.update(last_phase="review", last_result=result["reason"][-500:])
                     scenarios.append(detail)
-                self.record(identity, stage, memory, scenarios=scenarios)
+                self.record(identity, stage, memory, scenarios=scenarios,
+                            **({"capabilities": memory["capability_probe"]} if memory.get("capability_probe") else {}))
             autonomous.run(model, runtime, worker, payload["requirement"], memory, record, stop)
+        except autonomous.TransientUnavailable as exc:
+            transient = True
+            diagnostic = "模型服务连续重试后仍不可用。稍后可恢复本任务，已有证据已保存。" + str(exc)
         except autonomous.ProviderUnavailable as exc:
             missing.append({"code": "model_connection", "instruction": str(exc) + "。恢复后沿用已保存的验收结果。"})
         except core_acceptance.MissingInputs as exc:
@@ -465,7 +480,11 @@ class Engine:
         memory["missing"] = missing
         passed = sum(r.get("status") == "passed" for r in rows.values())
         done = not diagnostic and not missing and bool(passed) and passed == len(memory.get("demo_goals", []))
-        stage = "waiting_input" if missing else "demo_ready" if done else "failed"
+        stage = "waiting_input" if missing else "paused" if transient else "demo_ready" if done else "failed"
+        if transient:
+            memory["retry_notice"] = {"reason": diagnostic}
+        else:
+            memory.pop("retry_notice", None)
         memory["core_status"] = "blocked" if missing else "passed" if done else "incomplete"
         data = showcase.from_demo(entry, memory)
         if diagnostic:
@@ -500,7 +519,7 @@ class Engine:
                 trace.result("ok", outcome="delivered", kind=data["kind"], core_state="passed", passed_checks=passed)
                 return
         self.record(identity, stage, memory, passed=passed, conditions=missing, preview_kind=data["kind"])
-        trace.result("ok" if done else "paused" if missing else "error", outcome=stage, kind=data["kind"],
+        trace.result("ok" if done else "paused" if missing or transient else "error", outcome=stage, kind=data["kind"],
                      core_state=memory["core_status"], passed_checks=passed)
 
     def abandon_pending(self, identity):

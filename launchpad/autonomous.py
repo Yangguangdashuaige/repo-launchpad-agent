@@ -1,11 +1,12 @@
 """Discover a demonstration, run a task-specific recipe, and review captured evidence."""
 import base64
 import difflib
+import hashlib
 import json
 from pathlib import PurePosixPath
 from typing import TypedDict
 
-from . import replay
+from . import demo_entry, replay
 from .agents import ModelPayloadError, TransientModelError
 from .demo_runtime import validate_recipe
 from .demo_phases import PhaseFailure, attempts_used, budget
@@ -67,6 +68,7 @@ def validate_goals(reply, evidence):
             ("title", 180), ("source", 300), ("quote", 500), ("expect", 650))}
         require(item["quote"] in evidence["documents"].get(item["source"], ""), "验收目标须引用实际读取的项目文件。")
         item["kind"] = g["kind"]
+        demo_entry.bind(item, g, evidence["documents"])
         sample = g.get("input", "")
         require(isinstance(sample, str) and len(sample) <= 4000, "输入过长。")
         item["input"] = sample
@@ -113,6 +115,8 @@ def assertions(goal, rows):
         output = row["output"]
         if not output or goal["kind"] == "http" and row["status"] != goal["requests"][i]["status"]:
             return False
+        if goal.get("entrypoint") and row.get("invocation", {}).get("entrypoint") != goal["entrypoint"]:
+            return False
         if "contains" in check and check["contains"] not in output:
             return False
         if row.get("excerpt") and "contains" not in check:
@@ -134,6 +138,10 @@ class ProviderUnavailable(LaunchError):
     pass
 
 
+class TransientUnavailable(ProviderUnavailable):
+    pass
+
+
 def ask(model, role, prompt, context, validate):
     feedback = ""
     for attempt in range(3):
@@ -141,8 +149,12 @@ def ask(model, role, prompt, context, validate):
             answer = model.ask(role, prompt, {**context, "correction": feedback})
         except (ModelPayloadError, TransientModelError) as exc:
             feedback = str(exc)
-            if attempt == 2 and isinstance(exc, TransientModelError):
-                raise ProviderUnavailable(feedback) from exc
+            if isinstance(exc, TransientModelError):
+                if attempt == 2:
+                    raise TransientUnavailable(feedback) from exc
+                notice = getattr(model, "on_retry", None)
+                if notice:
+                    notice("model", attempt + 1, feedback)
             continue
         except LaunchError as exc:
             raise ProviderUnavailable(str(exc)) from exc
@@ -164,9 +176,15 @@ Each check is {equals:string}, {contains:string}, or {json_equals:any}. CLI/file
 For HTTP choose the project's actual port and requests [{method,path,status,body?:string}] and one corresponding
 functional assertion per response. For counters observe at least two successive values. Assert business output, not
 health/help/import success. Do not invent routes. The plan freezes the assertion before the implementation is written.
+For a direct repository CLI, read the executable and return entrypoint (exact file path). For Python Playwright
+Chromium return capability:"chromium". For SDK usage cite the real module. Consider capability probe results before
+choosing an optional scenario. Explicit requirements must survive an unavailable capability.
 If you need to inspect other files first, return {read:[exact paths]} or {list:"relative/directory"}."""
 IMPLEMENT = """Design or repair a disposable execution recipe from the evidence and prior diagnostic.
-Return {runtime:"python"|"node"|"go" or an official Docker Library image:tag with sh, packages:[PyPI wheel names, optional ==version],
+For goal.entrypoint use entry_args:[literal argv strings], optional input_name:"input.html", and omit script.
+Use {input} for the staged sample, {output} for the captured file. You may also use existing /repo/... inputs.
+For goal.capability chromium use runtime:"chromium": the matching Python Playwright and Chromium are installed.
+Return {runtime:"python"|"chromium"|"node"|"go" or an official Docker Library image:tag with sh, packages:[PyPI wheel names, optional ==version],
 services:[] or ["redis"] or up to three {alias,image:"official-name:tag",args:[strings],env:{literal demo values},
 packages?:[wheel names for python:3.12-slim sidecars installed in /tmp/deps]}. If a service image is unavailable,
 consider a real service binary distributed in a wheel running in a Python sidecar. For example redislite bundles
@@ -220,12 +238,20 @@ def consult(model, role, prompt, context, source, evidence, validate):
                {**context, **evidence}, validate)
 
 
-def recipe_or_condition(value):
+def recipe_or_condition(value, goal=None):
     require(isinstance(value, dict), "执行方案格式无效。")
     if value.get("blocked") == "sample":
         return {"blocked": "sample", "reason": text_field(value.get("reason"), 600)}
     if "unsupported" in value:
         return {"unsupported": text_field(value["unsupported"], 600)}
+    goal = goal or {}
+    if goal.get("capability"):
+        require(value.get("runtime") == goal["capability"], "该场景需要运行环境 " + goal["capability"])
+    if goal.get("entrypoint"):
+        script, argv = demo_entry.invocation(goal, value)
+        recipe = validate_recipe({**value, "script": script})
+        recipe.update(entrypoint=goal["entrypoint"], argv=argv)
+        return recipe
     return validate_recipe(value)
 
 
@@ -242,18 +268,32 @@ class MeasurementMismatch(LaunchError):
     """The independent reader measured a value outside the frozen assertion."""
 
 
-def verify_image(goal, observation, model, runtime, fixture, stop):
+def verify_image(goal, observation, model, runtime, fixture, stop, previous_check=None):
     """Examine the captured bytes without the producer's source or process."""
     folder = fixture.parent / (fixture.name + "-review")
     folder.mkdir(exist_ok=True)
     empty = folder / "empty"
     empty.mkdir(exist_ok=True)
     (folder / "result.png").write_bytes(base64.b64decode(observation["png"], validate=True))
-    (folder / "sample.txt").write_bytes((fixture / "sample.txt").read_bytes())
+    user_sample = fixture / "user.txt"
+    sample = (user_sample if user_sample.is_file() else fixture / "sample.txt").read_bytes()
+    sample_hash = hashlib.sha256(sample).hexdigest()
+    (folder / "sample.txt").write_bytes(sample)
     previous = ""
-    for _ in range(2):
+    # Re-run a previously successful independent reader on the new bytes, even
+    # when the old producer failed provenance review. Never reuse its verdict.
+    cached = None
+    if (previous_check and previous_check.get("script") and
+            (previous_check.get("sample_sha256") == sample_hash or
+             not previous_check.get("sample_sha256") and not user_sample.is_file())):
+        script = previous_check["script"]
+        packages = previous_check.get("packages")
+        if packages is None:  # Older checkpoints retained only the reader source.
+            packages = [p for token, p in (("PIL", "pillow"), ("zxingcpp", "zxing-cpp")) if token in script]
+        cached = validate_recipe({"runtime": "python", "script": script, "packages": packages})
+    for attempt in range(2):
         stop()
-        recipe = ask(model, "You are an independent acceptance agent.", """
+        recipe = cached if attempt == 0 and cached else ask(model, "You are an independent acceptance agent.", """
 Design a Python-based check for the actual PNG from another agent. Return {script:POSIX sh, packages:[wheel names]}.
 The original project is absent. Read /input/result.png and /input/sample.txt. Use an independent reader. For codes,
 decode the real image with zxing-cpp and pillow and compare the decoded value to the input. For other images
@@ -276,7 +316,9 @@ the measured property or decoded content. Do not generate a second image or echo
                 continue
             if output.splitlines()[-1].startswith("MISMATCH:"):
                 raise MeasurementMismatch("独立图像校验不符：" + output.splitlines()[-1][:1200])
-            return {"script": recipe["script"], "observed": output[:2000]}
+            return {"script": recipe["script"], "packages": recipe["packages"], "observed": output[:2000],
+                    "reused_reader": bool(cached and attempt == 0), "sha256": observation.get("sha256"),
+                    "sample_sha256": sample_hash}
     raise VerifierUnavailable("独立校验器运行失败，已保留原图：" + previous)
 
 
@@ -297,16 +339,28 @@ def run_goal(goal, source, fixture, model, runtime, evidence, history, save, sto
     def plan(_):
         stop()
         with observe("graph.demo_recipe", parent=parent):
-            if history and not history[-1]["observed"] and history[-1].get("runtime_version") != runtime.revision:
+            if (history and not goal.get("entrypoint") and not goal.get("capability")
+                    and not history[-1]["observed"] and history[-1].get("runtime_version") != runtime.revision):
                 return {"recipe": validate_recipe(history[-1]["recipe"]), "status": "run", "rows": [], "reason": ""}
             previous = checkpoint.get("previous_rounds", [])
             recent = ((previous[-1] if previous else []) + history)[-3:]
-            recipe = consult(model, "You are the deployment agent for an isolated demo.", IMPLEMENT,
+            prompt = IMPLEMENT
+            if goal.get("entrypoint"):
+                prompt = """Prepare the invocation of the frozen repository CLI in goal.entrypoint. Read its argument
+parser if needed. Return {runtime,entry_args:[literal argv strings],input_name,packages:[]}. For capability chromium
+use runtime chromium, with Python Playwright and its matching browser already available. Use {input} and {output}
+as individual argv strings for the staged sample and output file. Select an appropriate input filename extension.
+Omit script: the worker directly invokes the repository entry. Do not implement another renderer. You can request
+{read:[path]} or return {blocked:"sample",reason} or {unsupported:reason} if genuinely necessary."""
+                recent = [{"phase": a.get("phase"), "reason": a["reason"][-900:], "observed": [],
+                           "argv": a.get("recipe", {}).get("argv", [])} for a in recent]
+            recipe = consult(model, "You are the deployment agent for an isolated demo.", prompt,
                              {"goal": goal, "previous_attempts": [
                                  {**h, "observed": [{k: v for k, v in r.items() if k != "png"}
                                                     for r in h["observed"]]} for h in recent],
                               "diagnoses": diagnoses,
-                              "has_user_sample": (fixture / "user.txt").is_file()}, source, evidence, recipe_or_condition)
+                              "has_user_sample": (fixture / "user.txt").is_file()}, source, evidence,
+                             lambda value: recipe_or_condition(value, goal))
             if "blocked" in recipe or "unsupported" in recipe:
                 detail = recipe.get("reason") or recipe["unsupported"]
                 with observe("graph.demo_blocker_review", parent=parent) as assessment:
@@ -362,8 +416,11 @@ in {passed:false,reason:Chinese concrete next action}. Never ask for private cre
             passed = assertions(goal, rows)
             reason = state.get("reason") or "产物与预先固定的功能断言不符。"
             if passed and goal["kind"] == "png" and "verification" not in rows[0]:
+                prior = next((obs["verification"] for batch in reversed([*checkpoint.get("previous_rounds", []), history])
+                              for attempt in reversed(batch) for obs in attempt.get("observed", [])
+                              if obs.get("verification", {}).get("observed")), None)
                 try:
-                    rows[0]["verification"] = verify_image(goal, rows[0], model, runtime, fixture, stop)
+                    rows[0]["verification"] = verify_image(goal, rows[0], model, runtime, fixture, stop, prior)
                 except (Cancelled, ProviderUnavailable):
                     raise
                 except MeasurementMismatch as exc:
@@ -374,13 +431,16 @@ in {passed:false,reason:Chinese concrete next action}. Never ask for private cre
                 else:
                     save()
             if passed:
+                documents = evidence["documents"]
+                if goal.get("entrypoint"):
+                    documents = {key: documents[key] for key in (goal["source"], goal["entrypoint"]) if key in documents}
                 result = ask(model, "You are an independent acceptance agent.", """
 Review the frozen goal, source evidence, actual recipe and captured outputs. Return {passed:boolean,reason:Chinese}.
 Reject fabricated or hard-coded output, synthetic implementations, or a different capability. Check that data flows
 through the actual repository code. State the observed result. Judge only this scenario.""",
                              {"goal": goal, "recipe": state["recipe"], "observed": [
                                  {k: v for k, v in r.items() if k != "png"} for r in rows],
-                              "source": evidence["documents"]}, review)
+                              "source": documents}, review)
                 passed, reason = result["passed"], result["reason"]
             captured = checkpoint.pop("unreviewed", {})
             stage = state.get("phase") or "review"
@@ -419,9 +479,24 @@ def run(model, runtime, worker, requirement, memory, record, stop):
     evidence["available_images"] = runtime.inventory()
     if "demo_goals" not in memory:
         with observe("graph.demo_discovery"):
-            memory["demo_goals"] = consult(model, "You are the repository research agent.", DISCOVER,
-                                           {"requirement": requirement}, source, evidence,
-                                           lambda value: validate_goals(value, evidence))
+            def discover():
+                return consult(model, "You are the repository research agent.", DISCOVER,
+                               {"requirement": requirement}, source, evidence, lambda value: validate_goals(value, evidence))
+            goals = discover()
+            if any(g.get("capability") == "chromium" for g in goals):
+                record("capability_probe")
+                try:
+                    image = runtime.image("chromium")
+                except Cancelled:
+                    raise
+                except (LaunchError, replay.RuntimeFailure, OSError) as exc:
+                    memory["capability_probe"] = {"chromium": {"available": False, "reason": str(exc)[-1000:]}}
+                    evidence["capability_probe"] = memory["capability_probe"]
+                    if not requirement.strip():
+                        goals = discover()
+                else:
+                    memory["capability_probe"] = {"chromium": {"available": True, "image": image}}
+            memory["demo_goals"] = goals
         record("core_planned")
     outcomes = memory.setdefault("demo_results", {})
     for i, goal in enumerate(memory["demo_goals"]):
@@ -430,6 +505,11 @@ def run(model, runtime, worker, requirement, memory, record, stop):
         row = outcomes.setdefault(key, {"attempts": []})
         if row.get("status") == "passed":
             continue
+        for path in (goal.get("source"), goal.get("entrypoint")):
+            if path and path not in evidence["documents"]:
+                evidence["documents"].update(read_files(source, [path], {path}))
+        if not goal.get("entrypoint"):
+            demo_entry.bind(goal, goal, evidence["documents"])
         if row["attempts"] and row["attempts"][-1]["passed"]:
             row.update(status="passed", reason=row["attempts"][-1]["reason"])
             continue
@@ -440,6 +520,8 @@ def run(model, runtime, worker, requirement, memory, record, stop):
         fixture = worker / ("demo-input-" + key)
         fixture.mkdir(exist_ok=True)
         (fixture / "sample.txt").write_bytes(goal["input"].encode())
+        row.pop("status", None)
+        row.pop("reason", None)
         record("core_running")
         try:
             result = run_goal(goal, source, fixture, model, runtime, evidence, row["attempts"],

@@ -45,6 +45,7 @@ STAGES = {
     "core_planning": "Agent 正在发现核心流程", "core_planned": "核心验收计划已保存",
     "core_running": "执行核心验收", "core_reviewed": "核心验收已复核", "waiting_input": "等待补充条件",
     "core_environment": "补齐验收环境",
+    "retrying": "正在自动重试", "capability_probe": "验证浏览器截图能力",
 }
 
 
@@ -229,7 +230,13 @@ class LaunchpadWindow:
             self.append(f"{stamp}  {title}" + ("\n" + json.dumps(event["detail"], ensure_ascii=False, indent=2) if event["detail"] else ""))
             self.last_event = event["seq"]
         checkpoint = job["checkpoint"]
-        if job["stage"] == "waiting_input":
+        if job["stage"] == "retrying":
+            notice = checkpoint.get("retry_notice", {})
+            step = {"model": "模型调用", "dependency_download": "依赖下载"}.get(notice.get("step"), "当前步骤")
+            artifact = f"{step}暂时中断，自动重试第 {notice.get('attempt', 1)} 次。无需补充材料。"
+        elif job["stage"] == "paused" and checkpoint.get("retry_notice"):
+            artifact = checkpoint["retry_notice"]["reason"]
+        elif job["stage"] == "waiting_input":
             conditions = checkpoint.get("missing", [])
             artifact = "等待补充条件 · " + " ".join(item["instruction"] for item in conditions)
         elif checkpoint.get("showcase"):

@@ -8,7 +8,7 @@ from urllib.parse import urlsplit
 from .agents import NoRedirect
 
 
-def seed(cache, requirements, architecture, stop):
+def seed(cache, requirements, architecture, stop, *, max_file_mb=32):
     # pip is a launcher prerequisite. Its vendored wheel parser understands
     # compound ABI/platform tags even on a Windows host preparing Linux inputs.
     try:
@@ -22,6 +22,8 @@ def seed(cache, requirements, architecture, stop):
     if arch is None:
         return {}
     platforms = [f"manylinux_2_{i}_{arch}" for i in range(28, 16, -1)] + [f"manylinux2014_{arch}"]
+    if architecture == "amd64":
+        platforms += ["manylinux2010_x86_64", "manylinux1_x86_64"]
     supported = list(cpython_tags((3, 12), ["cp312"], platforms)) + list(compatible_tags((3, 12), "cp312", platforms))
     ranks = {tag: i for i, tag in enumerate(supported)}
     opener = urllib.request.build_opener(NoRedirect())
@@ -53,7 +55,7 @@ def seed(cache, requirements, architecture, stop):
             _, filename, file = min(choices, key=lambda choice: choice[:2])
             url, size, expected = urlsplit(file["url"]), file["size"], file["digests"]["sha256"]
             if (url.scheme != "https" or url.netloc != "files.pythonhosted.org" or url.path.split("/")[-1] != filename
-                    or not re.fullmatch("[a-f0-9]{64}", expected) or not 0 < size <= min(32 * 1024 * 1024, remaining)):
+                    or not re.fullmatch("[a-f0-9]{64}", expected) or not 0 < size <= min(max_file_mb * 1024 * 1024, remaining)):
                 continue
             dest = cache / filename
             if dest.is_file():

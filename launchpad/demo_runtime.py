@@ -9,7 +9,7 @@ import time
 import zlib
 from pathlib import Path
 
-from . import replay
+from . import browser_runtime, replay
 from .demo_phases import phase
 from .spec import require
 
@@ -34,14 +34,24 @@ TOOL_MOUNT = ["--mount", f"type=bind,source={Path(__file__).with_name('demo_tool
 
 def validate_recipe(data):
     require(isinstance(data, dict) and isinstance(data.get("runtime"), str) and (
-        data["runtime"] in IMAGES or OFFICIAL.fullmatch(data["runtime"])), "运行时须是官方基础镜像和具体标签。")
+        data["runtime"] in IMAGES or data["runtime"] == "chromium" or OFFICIAL.fullmatch(data["runtime"])), "请选择支持的运行环境或官方镜像标签。")
     script = data.get("script")
     runtime = next((k for k, v in IMAGES.items() if v == data["runtime"]), data["runtime"])
     require(isinstance(script, str) and 0 < len(script) <= 6000 and "\x00" not in script, "启动脚本缺失或过长。")
     packages = data.get("packages", [])
     require(isinstance(packages, list) and len(packages) <= 12 and all(
         isinstance(p, str) and PACKAGE.fullmatch(p) for p in packages)
-        and (not packages or runtime == "python"), "依赖仅接受 Python 3.12 的 PyPI wheel 包名和单个版本约束。")
+        and (not packages or runtime in {"python", "chromium"}), "依赖仅接受 Python 3.12 的 PyPI wheel 包名和单个版本约束。")
+    if runtime == "chromium":
+        bundled = {p.partition("==")[0]: p for p in browser_runtime.PACKAGES}
+        extra = []
+        for spec in packages:
+            name = re.split("[=~<>]", spec)[0].lower().replace("-", "_")
+            if name in bundled:
+                require(spec.lower().replace("-", "_") in {name, bundled[name]}, "浏览器环境已固定 " + bundled[name])
+            else:
+                extra.append(spec)
+        packages = extra
     services = data.get("services", [])
     require(isinstance(services, list) and len(services) <= 3, "每个场景最多启动三个辅助服务。")
     aliases, validated = set(), []
@@ -74,7 +84,7 @@ def validate_recipe(data):
     recipe = {"runtime": runtime, "script": script, "packages": packages, "services": validated}
     if "imports" in data:
         modules = data["imports"]
-        require(runtime == "python" and isinstance(modules, list) and len(modules) <= 12 and all(
+        require(runtime in {"python", "chromium"} and isinstance(modules, list) and len(modules) <= 12 and all(
             isinstance(m, str) and len(m) <= 100 and re.fullmatch(r"[A-Za-z_]\w*(?:\.[A-Za-z_]\w*)*", m, re.ASCII)
             for m in modules), "imports 仅接受 Python 依赖的模块名。")
         recipe["imports"] = modules
@@ -128,8 +138,10 @@ class DemoRuntime:
         self.mirror = settings.get("LAUNCHPAD_OFFICIAL_IMAGES_FROM_ECR") == "1"
         self.ids = {}
         self.unavailable = {}
+        self.on_retry = None
         implementation = hashlib.sha256()
-        for name in ("demo_runtime.py", "demo_tools.py", "go_modules.py", "wheel_cache.py", "script_preflight.py", "demo_phases.py"):
+        for name in ("demo_runtime.py", "browser_runtime.py", "browser_image.py", "demo_entry.py", "demo_tools.py",
+                     "go_modules.py", "wheel_cache.py", "script_preflight.py", "demo_phases.py"):
             implementation.update(Path(__file__).with_name(name).read_bytes())
         self.revision = implementation.hexdigest()[:16]
 
@@ -144,6 +156,10 @@ class DemoRuntime:
         return sorted(images)[:60]
 
     def image(self, runtime):
+        if runtime == "chromium":
+            if runtime not in self.ids:
+                self.ids[runtime] = browser_runtime.prepare(self, LIMITS)
+            return self.ids[runtime]
         if runtime in self.unavailable:
             raise replay.RuntimeFailure(self.unavailable[runtime])
         if runtime not in self.ids:
@@ -172,7 +188,7 @@ class DemoRuntime:
 
     def cleanup(self):
         name = self.sandbox.name
-        for args in [("rm", "-fv", name + suffix) for suffix in ("-preflight", "-web", "-npm", "-probe", "-app", "-svc0", "-svc1", "-svc2", "-fetch")] + [
+        for args in [("rm", "-fv", name + suffix) for suffix in ("-browser-probe", "-preflight", "-web", "-npm", "-probe", "-app", "-svc0", "-svc1", "-svc2", "-fetch")] + [
                 ("network", "rm", self.sandbox.network), ("network", "rm", self.sandbox.edge)]:
             try:
                 replay.command(["docker", *args], timeout=15)
@@ -191,7 +207,18 @@ class DemoRuntime:
         if not packages:
             return []
         with phase("dependency_download", "Python wheel：" + ", ".join(packages)):
-            return self._wheels(packages)
+            try:
+                return self._wheels(packages)
+            except replay.RuntimeFailure as exc:
+                if not self.on_retry or not any(t in str(exc).lower() for t in ("exceeded", "timed out", "connection reset", "temporary failure")):
+                    raise
+                self.on_retry("dependency_download", 1, str(exc))
+                try:
+                    self.docker("rm", "-fv", self.sandbox.name + "-fetch")
+                except replay.RuntimeFailure as cleanup:
+                    if "no such" not in str(cleanup).lower():
+                        raise
+                return self._wheels(packages)
 
     def _wheels(self, packages):
         image = self.image("python")
@@ -288,6 +315,11 @@ class DemoRuntime:
             raise
 
     def _execute(self, recipe, goal, source, fixture, ttl=240):
+        entry = goal.get("entrypoint")
+        if entry:
+            with phase("preflight"):
+                require(recipe.get("entrypoint") == entry and (source / entry).resolve().is_relative_to(source.resolve())
+                        and (source / entry).is_file(), "方案缺少固定提交中的必需入口。")
         with phase("environment"):
             require(source.is_dir() and (fixture / "run.sh").is_file() and (fixture / "sample.txt").is_file(),
                     "缺少固定源码目录、运行脚本或样例文件。")
@@ -296,7 +328,11 @@ class DemoRuntime:
             self.preflight(image, fixture)
         with phase("environment"):
             app = self.prepare(recipe, source, fixture, image, ttl)
-        return self.run_and_capture(app, goal)
+        rows = self.run_and_capture(app, goal)
+        if entry:
+            for row in rows:
+                row["invocation"] = {"entrypoint": entry, "argv": recipe["argv"], "image": image}
+        return rows
 
     def preflight(self, image, fixture):
         script = fixture / "run.sh"
@@ -355,7 +391,8 @@ class DemoRuntime:
                     *self.volume_limits(image), *mounts, *writable,
                     "--mount", f"type=bind,source={source},target={target},readonly",
                     "--mount", f"type=bind,source={fixture},target=/input,readonly",
-                    *app_env, "--env", "HOME=/tmp", "--env", "PYTHONPATH=/repo:/repo/src:/tmp/deps",
+                    *app_env, "--env", "HOME=/tmp", "--env", "PYTHONPATH=/repo:/repo/src:/tmp/deps" +
+                    (":/opt/launchpad-browser" if recipe["runtime"] == "chromium" else ""),
                     "--env", "GOCACHE=/tmp/gocache", "--env", "GOPATH=/tmp/go", "--workdir", "/repo",
                     "--entrypoint", "sh", image, "-c", f"exec sleep {int(ttl)}")
         if "npm_dir" in recipe:
@@ -370,7 +407,7 @@ class DemoRuntime:
         if recipe.get("imports"):
             with phase("dependency_install", "检查 Python 导入：" + ", ".join(recipe["imports"])):
                 self.docker("exec", app, "python", "-I", "-c",
-                            "import importlib, sys\nsys.path.insert(0, '/tmp/deps')\n"
+                            "import importlib, sys\nsys.path[:0] = ['/tmp/deps', '/opt/launchpad-browser']\n"
                             "for name in sys.argv[1:]:\n    importlib.import_module(name)",
                             *recipe["imports"])
         return app

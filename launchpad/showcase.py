@@ -196,6 +196,7 @@ def from_demo(entry, memory):
         legacy = sum(not a.get("phase") for a in history)
         cards.append({"title": goal["title"], "kind": goal["kind"], "expect": goal["expect"],
                       "source": goal["source"], "quote": goal["quote"], "input": goal["input"],
+                      "entrypoint": goal.get("entrypoint"), "capability": goal.get("capability"),
                       "requests": goal.get("requests", []), "port": goal.get("port"),
                       "checks": goal["checks"], "status": result.get("status", "pending"),
                       "reason": result.get("reason") or last.get("reason", ""),
@@ -227,6 +228,9 @@ def render_demos(data, source_url, runtime):
         if card["input"]:
             chunks.append(f'<h3>演示输入</h3><pre>{esc(card["input"])}</pre>')
         for i, obs in enumerate(card["observed"]):
+            if obs.get("invocation"):
+                chunks.append('<h3>实测仓库入口</h3><pre>' +
+                              esc(json.dumps(obs["invocation"]["argv"], ensure_ascii=False)) + '</pre>')
             if i < len(card["requests"]):
                 req = card["requests"][i]
                 chunks.append(f'<h3>{esc(req["method"])} {esc(req["path"])} · HTTP {esc(obs["status"])}</h3>')

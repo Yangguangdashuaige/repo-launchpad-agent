@@ -11,7 +11,7 @@ from contextlib import closing, contextmanager
 from pathlib import Path
 
 
-TRACE_VERSION = "0.8.1"
+TRACE_VERSION = "0.8.2"
 _CURRENT = contextvars.ContextVar("launchpad_trace", default=None)
 _LOGGER = logging.getLogger(__name__)
 _WARNED = False

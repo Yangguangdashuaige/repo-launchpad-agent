@@ -10,6 +10,7 @@ import zlib
 from pathlib import Path
 
 from . import replay
+from .demo_phases import phase
 from .spec import require
 
 
@@ -71,6 +72,12 @@ def validate_recipe(data):
         require(alias not in aliases, "服务别名重复。")
         aliases.add(alias)
     recipe = {"runtime": runtime, "script": script, "packages": packages, "services": validated}
+    if "imports" in data:
+        modules = data["imports"]
+        require(runtime == "python" and isinstance(modules, list) and len(modules) <= 12 and all(
+            isinstance(m, str) and len(m) <= 100 and re.fullmatch(r"[A-Za-z_]\w*(?:\.[A-Za-z_]\w*)*", m, re.ASCII)
+            for m in modules), "imports 仅接受 Python 依赖的模块名。")
+        recipe["imports"] = modules
     if data.get("npm_dir") is not None:
         path = data["npm_dir"]
         if isinstance(path, str):
@@ -122,7 +129,7 @@ class DemoRuntime:
         self.ids = {}
         self.unavailable = {}
         implementation = hashlib.sha256()
-        for name in ("demo_runtime.py", "demo_tools.py", "go_modules.py", "wheel_cache.py"):
+        for name in ("demo_runtime.py", "demo_tools.py", "go_modules.py", "wheel_cache.py", "script_preflight.py", "demo_phases.py"):
             implementation.update(Path(__file__).with_name(name).read_bytes())
         self.revision = implementation.hexdigest()[:16]
 
@@ -165,7 +172,7 @@ class DemoRuntime:
 
     def cleanup(self):
         name = self.sandbox.name
-        for args in [("rm", "-fv", name + suffix) for suffix in ("-web", "-npm", "-probe", "-app", "-svc0", "-svc1", "-svc2", "-fetch")] + [
+        for args in [("rm", "-fv", name + suffix) for suffix in ("-preflight", "-web", "-npm", "-probe", "-app", "-svc0", "-svc1", "-svc2", "-fetch")] + [
                 ("network", "rm", self.sandbox.network), ("network", "rm", self.sandbox.edge)]:
             try:
                 replay.command(["docker", *args], timeout=15)
@@ -183,6 +190,10 @@ class DemoRuntime:
     def wheels(self, packages):
         if not packages:
             return []
+        with phase("dependency_download", "Python wheel：" + ", ".join(packages)):
+            return self._wheels(packages)
+
+    def _wheels(self, packages):
         image = self.image("python")
         key = hashlib.sha256(json.dumps([image, sorted(packages)]).encode()).hexdigest()[:20]
         cache = self.worker / ("wheels-" + key)
@@ -277,9 +288,30 @@ class DemoRuntime:
             raise
 
     def _execute(self, recipe, goal, source, fixture, ttl=240):
+        with phase("environment"):
+            require(source.is_dir() and (fixture / "run.sh").is_file() and (fixture / "sample.txt").is_file(),
+                    "缺少固定源码目录、运行脚本或样例文件。")
+            image = self.image(recipe["runtime"])
+        with phase("preflight"):
+            self.preflight(image, fixture)
+        with phase("environment"):
+            app = self.prepare(recipe, source, fixture, image, ttl)
+        return self.run_and_capture(app, goal)
+
+    def preflight(self, image, fixture):
+        script = fixture / "run.sh"
+        checker = Path(__file__).with_name("script_preflight.py").resolve()
+        self.docker("run", "--rm", "--name", self.sandbox.name + "-preflight", "--network=none", *LIMITS,
+                    *self.volume_limits(image),
+                    "--mount", f"type=bind,source={script},target=/check/run.sh,readonly",
+                    "--mount", f"type=bind,source={checker},target=/check/check.py,readonly",
+                    "--entrypoint", "sh", image, "-ec",
+                    "sh -n /check/run.sh; if command -v python3 >/dev/null; then "
+                    "exec python3 -I /check/check.py /check/run.sh; fi", timeout=20)
+
+    def prepare(self, recipe, source, fixture, image, ttl):
         name, network = self.sandbox.name, self.sandbox.network
         app = name + "-app"
-        image = self.image(recipe["runtime"])
         mounts = self.wheels(recipe["packages"])
         app_env = (["--env", "PATH=/tmp/deps/bin:/usr/local/bin:/usr/bin:/bin"] if recipe["packages"] else [])
         self.docker("network", "create", "--internal", "--label", "io.repo-launchpad=managed", network)
@@ -293,12 +325,14 @@ class DemoRuntime:
             if svc.get("packages"):
                 env += self.wheels(svc["packages"])
                 env += ["--env", "HOME=/tmp", "--env", "PYTHONPATH=/tmp/deps", "--entrypoint", "sh"]
-                # Run supplied argv directly after the offline install, with no shell interpolation.
-                service_args = ["-ec", 'python -I -m pip --isolated install --no-index --no-cache-dir '
-                                '--find-links=/wheels --target=/tmp/deps ' + " ".join("'" + p + "'" for p in svc["packages"])
-                                + ' && exec "$@"', "service", *svc["args"]]
-            self.docker("run", "-d", "--name", name + f"-svc{i}", "--network", network, "--network-alias", svc["alias"],
+                service_args = ["-ec", 'while [ ! -f /tmp/launchpad-ready ]; do sleep 0.2; done; exec "$@"',
+                                "service", *svc["args"]]
+            service_name = name + f"-svc{i}"
+            self.docker("run", "-d", "--name", service_name, "--network", network, "--network-alias", svc["alias"],
                         *LIMITS, *self.volume_limits(sidecar), *env, sidecar, *service_args)
+            if svc.get("packages"):
+                self.install_wheels(service_name, svc["packages"])
+                self.docker("exec", service_name, "touch", "/tmp/launchpad-ready")
         target = "/source" if "npm_dir" in recipe else "/repo"
         go_runtime = recipe["runtime"] == "go" or recipe["runtime"].startswith("golang:")
         go_directory = None
@@ -310,7 +344,8 @@ class DemoRuntime:
                 matches = [d for d in dirs if d != "." and ("/repo/" + d) in recipe["script"]]
                 go_directory = max(matches, key=len) if matches else dirs[0] if len(dirs) == 1 else None
             if go_directory and (source / go_directory / "go.sum").is_file():
-                cache = prepare(self.worker, source / go_directory, self.sandbox.cancel)
+                with phase("dependency_download", "Go 模块 " + go_directory):
+                    cache = prepare(self.worker, source / go_directory, self.sandbox.cancel)
                 mounts += ["--mount", f"type=bind,source={cache},target=/go-proxy,readonly"]
                 app_env += ["--env", "GOPROXY=file:///go-proxy", "--env", "GOSUMDB=off", "--env", "GOTOOLCHAIN=local"]
             else:
@@ -324,26 +359,46 @@ class DemoRuntime:
                     "--env", "GOCACHE=/tmp/gocache", "--env", "GOPATH=/tmp/go", "--workdir", "/repo",
                     "--entrypoint", "sh", image, "-c", f"exec sleep {int(ttl)}")
         if "npm_dir" in recipe:
-            self.node_dependencies(app, source, recipe["npm_dir"], recipe.get("npm_dev", False))
+            with phase("dependency_install", "npm " + recipe["npm_dir"]):
+                self.node_dependencies(app, source, recipe["npm_dir"], recipe.get("npm_dev", False))
         if go_directory:
-            self.docker("exec", "--workdir", "/repo/" + go_directory, app, "go", "mod", "download", timeout=60)
-            self.docker("exec", "--workdir", "/repo/" + go_directory, app, "go", "mod", "verify")
+            with phase("dependency_install", "Go 模块 " + go_directory):
+                self.docker("exec", "--workdir", "/repo/" + go_directory, app, "go", "mod", "download", timeout=60)
+                self.docker("exec", "--workdir", "/repo/" + go_directory, app, "go", "mod", "verify")
         if recipe["packages"]:
-            self.docker("exec", app, "python", "-I", "-m", "pip", "--isolated", "install", "--no-index",
-                        "--no-cache-dir", "--find-links=/wheels", "--target=/tmp/deps", *recipe["packages"])
+            self.install_wheels(app, recipe["packages"])
+        if recipe.get("imports"):
+            with phase("dependency_install", "检查 Python 导入：" + ", ".join(recipe["imports"])):
+                self.docker("exec", app, "python", "-I", "-c",
+                            "import importlib, sys\nsys.path.insert(0, '/tmp/deps')\n"
+                            "for name in sys.argv[1:]:\n    importlib.import_module(name)",
+                            *recipe["imports"])
+        return app
+
+    def install_wheels(self, container, packages):
+        with phase("dependency_install", "离线安装 Python wheel：" + ", ".join(packages)):
+            self.docker("exec", container, "python", "-I", "-m", "pip", "--isolated", "install", "--no-index",
+                        "--no-cache-dir", "--find-links=/wheels", "--target=/tmp/deps", *packages)
+
+    def run_and_capture(self, app, goal):
         # stderr is kept out of the accepted functional output.
         command = ["sh", "-ec", "exec sh /input/run.sh >/tmp/demo.stdout 2>/tmp/demo.err"]
-        try:
-            if goal["kind"] == "http":
-                self.docker("exec", "-d", app, *command)
-                raw = self.docker("run", "--name", name + "-probe", "--network", "container:" + app,
-                                  *LIMITS, *TOOL_MOUNT, self.image("python"), "python", "-I", TOOL_FILE, "probe",
-                                  str(goal["port"]), json.dumps(goal["requests"]), timeout=95)
-                responses = [json.loads(line) for line in raw.splitlines()]
-                require(len(responses) == len(goal["requests"]), "HTTP 观测数量不符。")
-                return [{"output": r["body"], "status": r["status"], "mime": r["mime"], "excerpt": r["excerpt"]}
-                        for r in responses]
-            self.docker("exec", app, *command, timeout=75)
+        with phase("execution"):
+            try:
+                if goal["kind"] == "http":
+                    self.docker("exec", "-d", app, *command)
+                    raw = self.docker("run", "--name", self.sandbox.name + "-probe", "--network", "container:" + app,
+                                      *LIMITS, *TOOL_MOUNT, self.image("python"), "python", "-I", TOOL_FILE, "probe",
+                                      str(goal["port"]), json.dumps(goal["requests"]), timeout=95)
+                    responses = [json.loads(line) for line in raw.splitlines()]
+                    require(len(responses) == len(goal["requests"]), "HTTP 观测数量不符。")
+                    return [{"output": r["body"], "status": r["status"], "mime": r["mime"], "excerpt": r["excerpt"]}
+                            for r in responses]
+                self.docker("exec", app, *command, timeout=75)
+            except replay.RuntimeFailure as exc:
+                detail = self.docker("exec", app, "sh", "-c", "tail -c 1500 /tmp/demo.err 2>/dev/null || true")
+                raise replay.RuntimeFailure(str(exc)[-1100:] + "\n" + detail) from exc
+        with phase("capture"):
             if goal["kind"] == "png":
                 size = int(self.docker("exec", app, "sh", "-ec", "wc -c < /tmp/result.png"))
                 require(0 < size <= 72 * 1024, "PNG 产物须小于 72 KiB。")
@@ -359,6 +414,3 @@ class DemoRuntime:
             raw = base64.b64decode("".join(encoded.split()), validate=True).decode("utf-8")
             require(raw, "没有获得完整的文本产物（上限 8000 字节）。")
             return [{"output": raw}]
-        except (replay.RuntimeFailure, ValueError) as exc:
-            detail = self.docker("exec", app, "sh", "-c", "tail -c 1500 /tmp/demo.err 2>/dev/null || true")
-            raise replay.RuntimeFailure(str(exc)[-1100:] + "\n" + detail) from None

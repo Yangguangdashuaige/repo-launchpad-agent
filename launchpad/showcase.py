@@ -9,6 +9,7 @@ from urllib.parse import quote
 from .replay import local_asset_path
 from .spec import LaunchError, repo_url, require
 from .telemetry import observe
+from .demo_phases import attempts_used
 
 
 KINDS = {
@@ -190,14 +191,20 @@ def from_demo(entry, memory):
         result = memory.get("demo_results", {}).get(str(i), {})
         attempts = result.get("attempts", [])
         last = attempts[-1] if attempts else {}
+        history = [a for batch in result.get("previous_rounds", []) for a in batch] + attempts
+        pending_review = int(bool(result.get("unreviewed")))
+        legacy = sum(not a.get("phase") for a in history)
         cards.append({"title": goal["title"], "kind": goal["kind"], "expect": goal["expect"],
                       "source": goal["source"], "quote": goal["quote"], "input": goal["input"],
                       "requests": goal.get("requests", []), "port": goal.get("port"),
                       "checks": goal["checks"], "status": result.get("status", "pending"),
                       "reason": result.get("reason") or last.get("reason", ""),
                       "observed": last.get("observed", []), "images": last.get("images", {}),
-                      "recipe": last.get("recipe"), "attempts": len(attempts) +
-                      sum(len(batch) for batch in result.get("previous_rounds", []))})
+                      "recipe": last.get("recipe"), "attempts": len(history) + pending_review,
+                      "preflight_failures": attempts_used(history, "preflight"),
+                      "environment_failures": attempts_used(history, "environment"),
+                      "legacy_attempts": legacy,
+                      "execution_attempts": attempts_used(history, "execution") - legacy + pending_review})
     return {"schema": 1, "repo": entry["url"], "commit": entry["commit"], "name": entry["name"],
             "kind": "verified_demo" if memory["core_status"] == "passed" else "demo_report",
             "description": memory["public_pin"].get("description", ""), "demos": cards,
@@ -233,6 +240,10 @@ def render_demos(data, source_url, runtime):
                     chunks.append(f'<h3>独立读取结果</h3><pre>{esc(obs["verification"]["observed"])}</pre>')
         chunks.append(f'<p><strong>{esc(states.get(card["status"], "待执行"))}</strong> · '
                       f'{esc(card["reason"])}</p><details><summary>验收依据及尝试次数（{esc(card["attempts"])}）</summary>'
+                      f'<p>语法预检失败 {esc(card.get("preflight_failures", 0))} 次 · '
+                      f'环境准备失败 {esc(card.get("environment_failures", 0))} 次 · '
+                      f'功能试跑 {esc(card.get("execution_attempts", 0))} 次 · '
+                      f'旧记录阶段未知 {esc(card.get("legacy_attempts", card["attempts"]))} 次</p>'
                       f'<pre>{esc(json.dumps(card["checks"], ensure_ascii=False, indent=2))}</pre>'
                       f'<blockquote>{esc(card.get("quote", ""))}</blockquote>'
                       f'<a href="{esc(source_url(card["source"]))}">{esc(card["source"])}</a></details></section>')

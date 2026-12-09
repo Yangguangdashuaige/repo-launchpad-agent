@@ -8,6 +8,7 @@ from typing import TypedDict
 from . import replay
 from .agents import ModelPayloadError, TransientModelError
 from .demo_runtime import validate_recipe
+from .demo_phases import PhaseFailure, attempts_used, budget
 from .dependencies import activate_local
 from .spec import Cancelled, LaunchError, require
 from .telemetry import current, observe
@@ -183,6 +184,9 @@ For png, produce the real /tmp/result.png via the library. Python wheels are ins
 execution. No host resources. You may request {read:[exact paths]} for more source, or return
 {blocked:"sample", reason:Chinese text} only when an explicitly required user-specific non-secret input cannot be
 generated. For an unavailable platform or other prerequisite return {unsupported:Chinese reason with evidence}.
+For Python dependencies declare imports:[module names] for the third-party modules the script needs. They are
+checked offline before the script starts. Use the recorded failure phase when repairing. Preflight errors need a corrected script. A dependency download
+or installation failure happened before repository code ran: address those packages or the environment.
 Try equivalent documented local modes and generated fixtures before declaring anything unavailable."""
 
 
@@ -230,6 +234,14 @@ def review(value):
     return {"passed": value["passed"], "reason": text_field(value.get("reason"), 900)}
 
 
+class VerifierUnavailable(LaunchError):
+    """The verifier could not measure the artifact; retain it for review."""
+
+
+class MeasurementMismatch(LaunchError):
+    """The independent reader measured a value outside the frozen assertion."""
+
+
 def verify_image(goal, observation, model, runtime, fixture, stop):
     """Examine the captured bytes without the producer's source or process."""
     folder = fixture.parent / (fixture.name + "-review")
@@ -245,7 +257,8 @@ def verify_image(goal, observation, model, runtime, fixture, stop):
 Design a Python-based check for the actual PNG from another agent. Return {script:POSIX sh, packages:[wheel names]}.
 The original project is absent. Read /input/result.png and /input/sample.txt. Use an independent reader. For codes,
 decode the real image with zxing-cpp and pillow and compare the decoded value to the input. For other images
-check a property relevant to the specific goal beyond width/height. Exit nonzero on mismatch. On success print
+check a property relevant to the specific goal beyond width/height. For a measured mismatch print a final line
+starting with MISMATCH: and the actual measurement, and exit zero. Reserve nonzero exit for checker errors. On success print
 the measured property or decoded content. Do not generate a second image or echo the expected answer.""",
                      {"goal": goal, "last_error": previous},
                      lambda v: validate_recipe({"runtime": "python", "script": v["script"], "packages": v.get("packages", [])}))
@@ -257,8 +270,14 @@ the measured property or decoded content. Do not generate a second image or echo
         except (LaunchError, replay.RuntimeFailure, OSError) as exc:
             previous = str(exc)[-1200:]
         else:
-            return {"script": recipe["script"], "observed": rows[0]["output"][:2000]}
-    raise LaunchError("独立图像校验未通过：" + previous)
+            output = rows[0]["output"].strip()
+            if not output:
+                previous = "校验器退出成功但没有输出观测值。"
+                continue
+            if output.splitlines()[-1].startswith("MISMATCH:"):
+                raise MeasurementMismatch("独立图像校验不符：" + output.splitlines()[-1][:1200])
+            return {"script": recipe["script"], "observed": output[:2000]}
+    raise VerifierUnavailable("独立校验器运行失败，已保留原图：" + previous)
 
 
 class Step(TypedDict, total=False):
@@ -266,6 +285,7 @@ class Step(TypedDict, total=False):
     rows: list
     status: str
     reason: str
+    phase: str
 
 
 def run_goal(goal, source, fixture, model, runtime, evidence, history, save, stop, checkpoint=None):
@@ -279,10 +299,12 @@ def run_goal(goal, source, fixture, model, runtime, evidence, history, save, sto
         with observe("graph.demo_recipe", parent=parent):
             if history and not history[-1]["observed"] and history[-1].get("runtime_version") != runtime.revision:
                 return {"recipe": validate_recipe(history[-1]["recipe"]), "status": "run", "rows": [], "reason": ""}
+            previous = checkpoint.get("previous_rounds", [])
+            recent = ((previous[-1] if previous else []) + history)[-3:]
             recipe = consult(model, "You are the deployment agent for an isolated demo.", IMPLEMENT,
                              {"goal": goal, "previous_attempts": [
                                  {**h, "observed": [{k: v for k, v in r.items() if k != "png"}
-                                                    for r in h["observed"]]} for h in history[-3:]],
+                                                    for r in h["observed"]]} for h in recent],
                               "diagnoses": diagnoses,
                               "has_user_sample": (fixture / "user.txt").is_file()}, source, evidence, recipe_or_condition)
             if "blocked" in recipe or "unsupported" in recipe:
@@ -303,9 +325,10 @@ in {passed:false,reason:Chinese concrete next action}. Never ask for private cre
                     return {"status": "replan"}
                 status = "blocked" if "blocked" in recipe and verdict["passed"] else "unsupported"
                 return {"status": status, "reason": detail + " · " + verdict["reason"]}
-            if any(r.get("recipe") == recipe and r.get("runtime_version") == runtime.revision for r in history):
+            if any(r.get("recipe") == recipe and r.get("runtime_version") == runtime.revision
+                   and budget(r.get("phase")) != "environment" for r in history):
                 return {"status": "exhausted", "reason": "执行方案与已失败的尝试相同，未获得新证据。"}
-            return {"recipe": recipe, "status": "run", "rows": [], "reason": ""}
+            return {"recipe": recipe, "status": "run", "rows": [], "reason": "", "phase": ""}
 
     def execute(state):
         stop()
@@ -316,12 +339,21 @@ in {passed:false,reason:Chinese concrete next action}. Never ask for private cre
             except Cancelled:
                 raise
             except (replay.RuntimeFailure, LaunchError, OSError) as exc:
-                span.result("error", reason_code="demo_runtime")
-                return {"rows": [], "reason": str(exc)[-2400:]}
+                stage = exc.phase if isinstance(exc, PhaseFailure) else "execution"
+                reason = str(exc)[-2400:]
+                span.result("error", phase=stage, reason_code="demo_" + stage)
+                group = budget(stage)
+                if group != "execution":
+                    history.append({"recipe": state["recipe"], "observed": [], "reason": reason, "phase": stage,
+                                    "passed": False, "images": dict(runtime.ids), "runtime_version": runtime.revision})
+                    save()
+                    status = "exhausted" if attempts_used(history, group) >= 3 else "replan"
+                    return {"rows": [], "reason": reason, "phase": stage, "status": status}
+                return {"rows": [], "reason": reason, "phase": stage, "status": "review"}
             checkpoint["unreviewed"] = {"recipe": state["recipe"], "rows": rows, "reason": "",
                                         "images": dict(runtime.ids)}
             save()
-            return {"rows": rows, "reason": ""}
+            return {"rows": rows, "reason": "", "status": "review", "phase": "review"}
 
     def verify(state):
         stop()
@@ -334,8 +366,11 @@ in {passed:false,reason:Chinese concrete next action}. Never ask for private cre
                     rows[0]["verification"] = verify_image(goal, rows[0], model, runtime, fixture, stop)
                 except (Cancelled, ProviderUnavailable):
                     raise
-                except LaunchError as exc:
+                except MeasurementMismatch as exc:
                     passed, reason = False, str(exc)
+                except LaunchError as exc:
+                    span.result("error", phase="review", reason_code="demo_verifier_unavailable")
+                    return {"status": "exhausted", "reason": str(exc)}
                 else:
                     save()
             if passed:
@@ -348,11 +383,13 @@ through the actual repository code. State the observed result. Judge only this s
                               "source": evidence["documents"]}, review)
                 passed, reason = result["passed"], result["reason"]
             captured = checkpoint.pop("unreviewed", {})
-            history.append({"recipe": state["recipe"], "observed": rows, "reason": reason, "passed": passed,
+            stage = state.get("phase") or "review"
+            history.append({"recipe": state["recipe"], "observed": rows, "reason": reason, "passed": passed, "phase": stage,
                             "images": captured.get("images", dict(runtime.ids)), "runtime_version": runtime.revision})
             save()
-            status = "passed" if passed else "exhausted" if len(history) >= 3 else "retry"
-            span.add(outcome=status, attempt=len(history))
+            count = attempts_used(history, "execution")
+            status = "passed" if passed else "exhausted" if count >= 3 else "retry"
+            span.add(outcome=status, attempt=count, phase=stage)
             if not passed:
                 span.result("error", reason_code="demo_evidence_rejected" if rows else "demo_runtime")
             return {"status": status, "reason": reason}
@@ -370,10 +407,10 @@ through the actual repository code. State the observed result. Judge only this s
             save()
     graph.add_edge(START, "verify" if saved else "plan")
     graph.add_conditional_edges("plan", lambda s: {"run": "execute", "replan": "plan"}.get(s["status"], END))
-    graph.add_edge("execute", "verify")
+    graph.add_conditional_edges("execute", lambda s: {"replan": "plan", "review": "verify"}.get(s["status"], END))
     graph.add_conditional_edges("verify", lambda s: "plan" if s["status"] == "retry" else END)
     with tracing_context(enabled=False):
-        return graph.compile().invoke(saved)
+        return graph.compile().invoke(saved, {"recursion_limit": 40})
 
 
 def run(model, runtime, worker, requirement, memory, record, stop):
@@ -396,7 +433,8 @@ def run(model, runtime, worker, requirement, memory, record, stop):
         if row["attempts"] and row["attempts"][-1]["passed"]:
             row.update(status="passed", reason=row["attempts"][-1]["reason"])
             continue
-        if len(row["attempts"]) >= 3:
+        if (not row.get("unreviewed") and row["attempts"]
+                and attempts_used(row["attempts"], budget(row["attempts"][-1].get("phase"))) >= 3):
             row.update(status="exhausted", reason=row["attempts"][-1]["reason"])
             continue
         fixture = worker / ("demo-input-" + key)

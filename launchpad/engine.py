@@ -443,7 +443,10 @@ class Engine:
                               "state": result.get("status", "review" if result.get("unreviewed") else "planned"),
                               "attempts": len(attempts)}
                     if attempts:
+                        detail["last_phase"] = attempts[-1].get("phase", "unknown")
                         detail["last_result"] = attempts[-1]["reason"][-500:]
+                    if result.get("status") == "exhausted" and result.get("unreviewed"):
+                        detail.update(last_phase="review", last_result=result["reason"][-500:])
                     scenarios.append(detail)
                 self.record(identity, stage, memory, scenarios=scenarios)
             autonomous.run(model, runtime, worker, payload["requirement"], memory, record, stop)

@@ -408,10 +408,10 @@ class LaunchpadWindow:
         try:
             with zipfile.ZipFile(path) as archive:
                 if "manifest.json" not in archive.namelist() and "showcase.json" in archive.namelist():
-                    data = read_archive(archive)
                     # Re-render imported structured data. Do not open untrusted HTML straight from the ZIP.
                     imported = self.store.root / "imports"
                     imported.mkdir(exist_ok=True)
+                    data = read_archive(archive, imported)
                     page = imported / f"{uuid.uuid4().hex}.html"
                     write(page, data)
                     webbrowser.open(page.resolve().as_uri())

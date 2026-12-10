@@ -137,7 +137,14 @@ class PackageRegistry(http.server.BaseHTTPRequestHandler):
 
 
 if __name__ == "__main__":
-    if sys.argv[1] == "probe":
+    if sys.argv[1] == "static":
+        class Static(http.server.SimpleHTTPRequestHandler):
+            def end_headers(self):
+                self.send_header("Content-Security-Policy", WebPreview.policy)
+                super().end_headers()
+        with http.server.ThreadingHTTPServer(("0.0.0.0", 8000), Static) as server:
+            server.serve_forever()
+    elif sys.argv[1] == "probe":
         probe(int(sys.argv[2]), json.loads(sys.argv[3]))
     elif sys.argv[1] == "web":
         with http.server.ThreadingHTTPServer(("0.0.0.0", 8080), WebPreview) as server:

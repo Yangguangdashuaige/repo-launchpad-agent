@@ -2,7 +2,6 @@
 import json
 import os
 import re
-import socket
 import ssl
 from http.client import IncompleteRead
 import urllib.error
@@ -100,7 +99,7 @@ class Model:
             raise LaunchError(f"模型服务返回 HTTP {error.code}，请检查 .env 中的接口、模型名和密钥。") from None
         except urllib.error.URLError as error:
             call.result("error", reason_code="model_transport", error_type=type(error.reason).__name__)
-            if isinstance(error.reason, (TimeoutError, ConnectionError, socket.gaierror, ssl.SSLEOFError)):
+            if isinstance(error.reason, OSError) and not isinstance(error.reason, ssl.SSLCertVerificationError):
                 raise TransientModelError(f"模型连接暂时失败（{type(error.reason).__name__}）") from None
             raise LaunchError(f"模型连接失败（{type(error.reason).__name__}）") from None
         except (TimeoutError, ConnectionError, ssl.SSLEOFError, IncompleteRead):

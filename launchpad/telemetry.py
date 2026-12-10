@@ -11,7 +11,7 @@ from contextlib import closing, contextmanager
 from pathlib import Path
 
 
-TRACE_VERSION = "0.9.0"
+TRACE_VERSION = "0.10.0"
 _CURRENT = contextvars.ContextVar("launchpad_trace", default=None)
 _LOGGER = logging.getLogger(__name__)
 _WARNED = False
@@ -24,6 +24,7 @@ _ATTRIBUTE_KEYS = frozenset({
     "input_tokens", "output_tokens", "total_tokens", "reasoning_tokens", "cache_tokens", "finish_reason", "provided_usage",
     "repair_deployment", "repair_checks", "run_kind", "startup_probes", "cancelled", "trigger", "baseline_count",
     "response_kind", "response_items", "contract_attempts", "correction", "degraded", "core_state", "reused_steps",
+    "browser_actions", "input_mode",
 })
 
 

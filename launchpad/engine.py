@@ -9,6 +9,7 @@ import time
 import zipfile
 from contextlib import ExitStack
 from pathlib import Path, PurePosixPath, PureWindowsPath
+from tempfile import TemporaryDirectory
 
 from . import core_acceptance, release, replay, showcase, snapshots
 from .agents import Model
@@ -38,8 +39,8 @@ def safe_unpack(archive, destination, *, omit_links=False, prefix="", stop=lambd
     reserved = getattr(ntpath, "isreserved", lambda part: PureWindowsPath(part).is_reserved())
     with zipfile.ZipFile(archive) as zf:
         entries = zf.infolist()
-        require(len(entries) <= 20_000 and sum(i.file_size for i in entries) <= 150 * 1024 * 1024,
-                "Repository snapshot exceeds the trial size limit")
+        if len(entries) > 20_000 or sum(i.file_size for i in entries) > snapshots.MAX_EXPANDED:
+            raise snapshots.SnapshotLimit("Repository snapshot exceeds the trial size limit")
         for index, info in enumerate(entries):
             if index % 64 == 0:
                 stop()
@@ -414,6 +415,7 @@ class Engine:
         source = worker / "source"
         settings = os.environ if self.settings is None else self.settings
         runtime = DemoRuntime(worker, stop, settings)
+        memory.pop("retry_notice", None)
         missing = []
         diagnostic = ""
         transient = False
@@ -442,7 +444,7 @@ class Engine:
                 runtime.cleanup()
             if memory.get("demo_source") != entry["commit"] or not source.is_dir():
                 self.record(identity, "checkout", memory, commit=entry["commit"])
-                route = self.checkout(entry, worker, stop)
+                route = self.checkout_demo(entry, worker, stop, model, payload["requirement"], memory)
                 memory["demo_source"] = entry["commit"]
                 self.record(identity, "source_ready", memory, route=route)
             def record(stage):
@@ -464,7 +466,7 @@ class Engine:
             autonomous.run(model, runtime, worker, payload["requirement"], memory, record, stop)
         except autonomous.TransientUnavailable as exc:
             transient = True
-            diagnostic = "模型服务连续重试后仍不可用。稍后可恢复本任务，已有证据已保存。" + str(exc)
+            diagnostic = str(exc) + "。稍后可恢复本任务，已有证据已保存。"
         except autonomous.ProviderUnavailable as exc:
             missing.append({"code": "model_connection", "instruction": str(exc) + "。恢复后沿用已保存的验收结果。"})
         except core_acceptance.MissingInputs as exc:
@@ -537,7 +539,7 @@ class Engine:
         try:
             with observe("showcase.publish") as view:
                 with zipfile.ZipFile(partial, "w", compression=zipfile.ZIP_DEFLATED) as archive:
-                    showcase.archive_showcase(archive, data)
+                    showcase.archive_showcase(archive, data, worker)
                     archive.writestr("README.txt", "解压后打开 preview.html。此交付不需要安装模型、Python 或 Docker。\n")
                 stop()
                 showcase.write(path, data)
@@ -546,6 +548,49 @@ class Engine:
             memory.update(showcase=str(path), preview_kind=data["kind"], bundle=str(bundle))
         finally:
             remove_managed(worker, partial)
+
+    def checkout_demo(self, entry, worker, stop, model, requirement, memory):
+        from . import autonomous, partial_source
+        source = worker / "source"
+        def partial(only_if_large):
+            def choose(paths, validate):
+                return autonomous.ask(model, "You are the repository research agent.",
+                    "Select exact paths for ONE representative runnable example matching the request. "
+                    "Prefer a self-contained interactive HTML tool with a meaningful input and output when no "
+                    "requirement is supplied. Include essential local code/config only. Static references and "
+                    "the root README are fetched automatically. Return {paths:[...]}.",
+                    {"paths": paths, "requirement": requirement}, validate)
+            with TemporaryDirectory(dir=worker) as tmp, observe("source.partial_checkout") as span:
+                snap = Path(tmp) / "files.zip"
+                manifest = partial_source.acquire(entry, snap, stop, choose, only_if_large=only_if_large)
+                if manifest is None:
+                    return False
+                stage = Path(tmp) / "source"
+                safe_unpack(snap, stage, stop=stop)
+                stop()
+                remove_managed(worker, source)
+                self.publish_source(stage, source, stop)
+                memory["partial_source"] = manifest
+                span.add(bytes=manifest["bytes"], response_items=len(manifest["files"]))
+                return True
+        route = None
+        # GitHub's reported KiB covers Git history, not expanded checkout bytes.
+        # Use a tree measurement when near the limit before transferring the archive.
+        if memory["public_pin"].get("size_kib", 0) >= snapshots.MAX_EXPANDED // 2048:
+            try:
+                if partial(True):
+                    route = "partial"
+            except (Cancelled, autonomous.ProviderUnavailable):
+                raise
+            except LaunchError:
+                pass  # The repository history size is only a hint. Try the fixed archive.
+        if not route:
+            try:
+                route = self.checkout(entry, worker, stop)
+            except snapshots.SnapshotLimit:
+                partial(False)
+                route = "partial"
+        return route
 
     def checkout(self, entry, worker, stop):
         git_dir, snap, stage, source = (worker / name for name in ("fetch.git", "source.zip", "source.partial", "source"))
@@ -581,15 +626,7 @@ class Engine:
                 route = "git"
             require(stage.resolve().is_relative_to(worker.resolve()) and source.resolve().is_relative_to(worker.resolve()),
                     "Checkout paths escaped workspace")
-            for attempt in range(6):
-                try:
-                    stage.replace(source)
-                    break
-                except PermissionError:
-                    if os.name != "nt" or attempt == 5:
-                        raise
-                    stop()
-                    time.sleep(.25 * (attempt + 1))
+            self.publish_source(stage, source, stop)
             if cache:
                 shutil.copyfile(snap, cached)
                 cached.replace(cache)
@@ -597,6 +634,30 @@ class Engine:
         finally:
             for path in (git_dir, snap, stage, cached):
                 remove_managed(worker, path)
+
+    @staticmethod
+    def publish_source(stage, source, stop):
+        for attempt in range(6):
+            try:
+                stage.replace(source)
+                return
+            except PermissionError:
+                if os.name != "nt" or source.exists():
+                    raise
+                if attempt == 5:
+                    # Windows can lock a directory rename while allowing all files to be read.
+                    # The per-job lease excludes readers until source_ready is committed.
+                    def copy(src, dest):
+                        stop()
+                        return shutil.copyfile(src, dest)
+                    try:
+                        shutil.copytree(stage, source, copy_function=copy)
+                    except BaseException:
+                        remove_managed(source.parent, source)
+                        raise
+                    return
+                stop()
+                time.sleep(.25 * (attempt + 1))
 
     @staticmethod
     def pack(entry, sandbox, worker, candidate, memory, stop):

@@ -14,6 +14,11 @@ from .telemetry import observe
 
 
 MAX_DOWNLOAD = 160 * 1024 * 1024
+MAX_EXPANDED = 150 * 1024 * 1024
+
+
+class SnapshotLimit(LaunchError):
+    """The transport or extraction exceeded the whole-checkout budget."""
 
 
 def git_archive(entry, git_dir, archive, stop, *, fetch_timeout=150):
@@ -49,11 +54,14 @@ def download(entry, archive, stop):
                 size = 0
                 length = response.headers.get("Content-Length")
                 if length is not None:
-                    require(length.isdecimal() and int(length) <= MAX_DOWNLOAD, "源码 ZIP 大小无效或超过下载上限。")
+                    require(length.isdecimal(), "源码 ZIP 大小无效。")
+                    if int(length) > MAX_DOWNLOAD:
+                        raise SnapshotLimit("源码 ZIP 超过下载上限。")
                 while chunk := response.read(256 * 1024):
                     stop()
                     size += len(chunk)
-                    require(size <= MAX_DOWNLOAD, "源码 ZIP 超过下载上限。")
+                    if size > MAX_DOWNLOAD:
+                        raise SnapshotLimit("源码 ZIP 超过下载上限。")
                     require(time.monotonic() <= deadline, "源码 ZIP 下载超时。")
                     output.write(chunk)
                 if length is not None and size != int(length):
@@ -70,7 +78,8 @@ def download(entry, archive, stop):
 
 
 def digest(path, stop):
-    require(path.stat().st_size <= MAX_DOWNLOAD, "源码 ZIP 超过大小限制。")
+    if path.stat().st_size > MAX_DOWNLOAD:
+        raise SnapshotLimit("源码 ZIP 超过大小限制。")
     value = hashlib.sha256()
     with path.open("rb") as source:
         while chunk := source.read(1024 * 1024):
@@ -119,7 +128,7 @@ def acquire(entry, root, git_dir, archive, stage, stop, unpack, clear_stage):
         with observe("source.github_archive"):
             try:
                 download(entry, archive, stop)
-            except Cancelled:
+            except (Cancelled, SnapshotLimit):
                 raise
             except (OSError, http.client.HTTPException, LaunchError) as exc:
                 raise LaunchError(f"获取固定提交失败。Git：{git_error}。GitHub 源码归档：{exc}") from None

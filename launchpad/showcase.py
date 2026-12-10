@@ -1,6 +1,7 @@
 """Render a portable preview from bounded facts, never from executable model output."""
 import base64
 import html
+import hashlib
 import json
 import re
 from html.parser import HTMLParser
@@ -10,6 +11,7 @@ from .replay import local_asset_path
 from .spec import LaunchError, repo_url, require
 from .telemetry import observe
 from .demo_phases import attempts_used
+from . import presentation
 
 
 KINDS = {
@@ -198,6 +200,7 @@ def from_demo(entry, memory):
                       "source": goal["source"], "quote": goal["quote"], "input": goal["input"],
                       "entrypoint": goal.get("entrypoint"), "capability": goal.get("capability"),
                       "requests": goal.get("requests", []), "port": goal.get("port"),
+                      "browser": goal.get("browser"),
                       "checks": goal["checks"], "status": result.get("status", "pending"),
                       "reason": result.get("reason") or last.get("reason", ""),
                       "observed": last.get("observed", []), "images": last.get("images", {}),
@@ -227,6 +230,9 @@ def render_demos(data, source_url, runtime):
                 offered = True
         if card["input"]:
             chunks.append(f'<h3>演示输入</h3><pre>{esc(card["input"])}</pre>')
+        if card.get("browser"):
+            chunks.append('<details><summary>浏览器实测操作</summary><pre>' +
+                          esc(json.dumps(card["browser"]["steps"], ensure_ascii=False, indent=2)) + '</pre></details>')
         for i, obs in enumerate(card["observed"]):
             if obs.get("invocation"):
                 chunks.append('<h3>实测仓库入口</h3><pre>' +
@@ -238,6 +244,9 @@ def render_demos(data, source_url, runtime):
                     chunks.append(f'<pre>{esc(req["body"])}</pre>')
             caption = "实际输出（节选）" if obs.get("excerpt") else "实际输出"
             chunks.append(f'<h3>{caption}</h3><pre>{esc(obs["output"])}</pre>')
+            digest = obs.get("pptx_sha256")
+            if card["status"] == "passed" and isinstance(digest, str) and re.fullmatch("[0-9a-f]{64}", digest):
+                chunks.append(f'<a download="presentation.pptx" href="results/{digest}.pptx">下载已验收的 PPTX</a>')
             if card["kind"] == "png" and re.fullmatch(r"[A-Za-z0-9+/=]{1,98304}", obs.get("png", "")):
                 chunks.append(f'<img alt="{esc(card["title"])}" style="max-width:100%;height:auto" src="data:image/png;base64,{obs["png"]}">')
                 if obs.get("verification"):
@@ -347,7 +356,7 @@ def write(path, data, runtime=None):
     temp.replace(path)
 
 
-def archive_showcase(archive, data):
+def archive_showcase(archive, data, worker=None):
     payload = json.dumps(data, ensure_ascii=False).encode("utf-8")
     require(len(payload) <= MAX_ARTIFACT, "展示数据超过交付上限。")
     archive.writestr("showcase.json", payload)
@@ -360,7 +369,15 @@ def archive_showcase(archive, data):
                     archive.writestr(f"recipes/{i}/run.sh", card["recipe"]["script"].encode("utf-8"))
                     archive.writestr(f"recipes/{i}/sample.txt", card["input"].encode("utf-8"))
                 for j, observation in enumerate(card["observed"], 1):
-                    if "png" in observation:
+                    if "pptx_sha256" in observation:
+                        digest = observation["pptx_sha256"]
+                        require(worker is not None and re.fullmatch("[0-9a-f]{64}", digest), "PPTX 摘要无效。")
+                        name = f"results/{digest}.pptx"
+                        raw = (worker / name).read_bytes()
+                        require(hashlib.sha256(raw).hexdigest() == digest, "发布前 PPTX 摘要发生变化。")
+                        if name not in archive.namelist():
+                            archive.writestr(name, raw)
+                    elif "png" in observation:
                         archive.writestr(f"results/{i}-{j}.png", base64.b64decode(observation["png"], validate=True))
                     else:
                         archive.writestr(f"results/{i}-{j}.txt", observation["output"].encode("utf-8"))
@@ -368,9 +385,22 @@ def archive_showcase(archive, data):
         archive.writestr("acceptance.json", json.dumps(data["acceptance"], ensure_ascii=False, indent=2))
 
 
-def read_archive(archive):
+def read_archive(archive, destination=None):
     info = archive.getinfo("showcase.json")
     require(info.file_size <= MAX_ARTIFACT, "展示数据超过交付上限。")
     data = json.loads(archive.read(info))
     require(isinstance(data, dict) and data.get("schema") == 1, "无效的展示数据版本。")
+    if destination is not None:
+        for card in data.get("demos", []):
+            for row in card.get("observed", []):
+                digest = row.get("pptx_sha256")
+                if card.get("status") == "passed" and digest is not None:
+                    require(isinstance(digest, str) and re.fullmatch("[0-9a-f]{64}", digest), "PPTX 摘要无效。")
+                    name = f"results/{digest}.pptx"
+                    require(archive.getinfo(name).file_size <= presentation.MAX_BYTES, "导入的 PPTX 过大。")
+                    raw = archive.read(name)
+                    require(presentation.inspect(raw)["pptx_sha256"] == digest, "导入的 PPTX 摘要不匹配。")
+                    target = destination / name
+                    target.parent.mkdir(exist_ok=True)
+                    target.write_bytes(raw)
     return data

@@ -9,7 +9,7 @@ import time
 import zlib
 from pathlib import Path
 
-from . import browser_runtime, replay
+from . import browser_runtime, presentation, replay
 from .demo_phases import phase
 from .spec import require
 
@@ -30,6 +30,8 @@ GO_LIMITS = limits(2, 896, 448)
 PACKAGE = re.compile(r"[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}(?:(?:==|>=|~=|<=)[a-zA-Z0-9.]{1,32})?")
 TOOL_FILE = "/opt/launchpad-tool.py"
 TOOL_MOUNT = ["--mount", f"type=bind,source={Path(__file__).with_name('demo_tools.py').resolve()},target={TOOL_FILE},readonly"]
+BROWSER_MOUNTS = [arg for filename in ("web_trial.py", "demo_tools.py") for arg in
+                  ("--mount", f"type=bind,source={Path(__file__).with_name(filename).resolve()},target=/check/{filename},readonly")]
 
 
 def validate_recipe(data):
@@ -141,7 +143,7 @@ class DemoRuntime:
         self.on_retry = None
         implementation = hashlib.sha256()
         for name in ("demo_runtime.py", "browser_runtime.py", "browser_image.py", "demo_entry.py", "demo_tools.py",
-                     "go_modules.py", "wheel_cache.py", "script_preflight.py", "demo_phases.py"):
+                     "go_modules.py", "wheel_cache.py", "script_preflight.py", "demo_phases.py", "web_trial.py", "presentation.py"):
             implementation.update(Path(__file__).with_name(name).read_bytes())
         self.revision = implementation.hexdigest()[:16]
 
@@ -154,6 +156,22 @@ class DemoRuntime:
             if OFFICIAL.fullmatch(ref) and re.fullmatch(r"sha256:[a-f0-9]{64}", digest):
                 images.add(ref)
         return sorted(images)[:60]
+
+    def inspect_page(self, source, path, browser=None):
+        return json.loads(self.docker("run", "--rm", "--network=none", *LIMITS, *BROWSER_MOUNTS,
+            "--mount", f"type=bind,source={source},target=/repo,readonly", "--env", "HOME=/tmp", "--entrypoint", "python",
+            self.image("chromium"), "-I", "/check/web_trial.py", "check" if browser and "expected" in browser else "inspect",
+            path, *([json.dumps(browser)] if browser else []), timeout=35))
+
+    def probe_node_package(self, source, package, dev):
+        fixture = self.worker / "demo-npm-probe"
+        fixture.mkdir(exist_ok=True)
+        recipe = validate_recipe({"runtime": "node", "npm_dir": package, "npm_dev": dev, "script": "exec node --version"})
+        (fixture / "sample.txt").write_bytes(b"")
+        (fixture / "run.sh").write_text(recipe["script"], encoding="ascii")
+        with observe("demo.package_probe"):
+            rows = self.execute(recipe, {"kind": "cli"}, source, fixture)
+        return rows[0]["output"].strip()
 
     def image(self, runtime):
         if runtime == "chromium":
@@ -316,10 +334,20 @@ class DemoRuntime:
 
     def _execute(self, recipe, goal, source, fixture, ttl=240):
         entry = goal.get("entrypoint")
+        invocation = None
         if entry:
             with phase("preflight"):
                 require(recipe.get("entrypoint") == entry and (source / entry).resolve().is_relative_to(source.resolve())
                         and (source / entry).is_file(), "方案缺少固定提交中的必需入口。")
+                mode = recipe.get("input_mode", "file" if "/tmp/launchpad-input/" in recipe["script"] else "none")
+                invocation = {"entrypoint": entry, "argv": list(recipe["argv"]), "input_mode": mode}
+                if mode in ("stdin", "file", "argv"):
+                    sample = fixture / "user.txt"
+                    raw = (sample if sample.is_file() else fixture / "sample.txt").read_bytes()
+                    invocation.update(input_bytes=len(raw), input_sha256=hashlib.sha256(raw).hexdigest())
+                    if mode == "argv":
+                        require(b"\0" not in raw, "argv 无法传递包含 NUL 的样例，请选择文件或标准输入。")
+                        invocation["argv"] = [raw.decode("utf-8") if a == "{value}" else a for a in invocation["argv"]]
         with phase("environment"):
             require(source.is_dir() and (fixture / "run.sh").is_file() and (fixture / "sample.txt").is_file(),
                     "缺少固定源码目录、运行脚本或样例文件。")
@@ -329,9 +357,9 @@ class DemoRuntime:
         with phase("environment"):
             app = self.prepare(recipe, source, fixture, image, ttl)
         rows = self.run_and_capture(app, goal)
-        if entry:
+        if invocation:
             for row in rows:
-                row["invocation"] = {"entrypoint": entry, "argv": recipe["argv"], "image": image}
+                row["invocation"] = {**invocation, "image": image}
         return rows
 
     def preflight(self, image, fixture):
@@ -386,9 +414,10 @@ class DemoRuntime:
                 app_env += ["--env", "GOPROXY=file:///go-proxy", "--env", "GOSUMDB=off", "--env", "GOTOOLCHAIN=local"]
             else:
                 go_directory = None
-        writable = ["--tmpfs", "/repo:rw,nosuid,nodev,size=240m,mode=1777"] if "npm_dir" in recipe else []
+        # Native npm build tools (e.g. esbuild) execute from this disposable copy.
+        writable = ["--tmpfs", "/repo:rw,exec,nosuid,nodev,size=240m,mode=1777"] if "npm_dir" in recipe else []
         self.docker("run", "-d", "--name", app, "--network", network, *(GO_LIMITS if go_runtime else LIMITS),
-                    *self.volume_limits(image), *mounts, *writable,
+                    *self.volume_limits(image), *mounts, *writable, *(TOOL_MOUNT if recipe.get("static_page") else []),
                     "--mount", f"type=bind,source={source},target={target},readonly",
                     "--mount", f"type=bind,source={fixture},target=/input,readonly",
                     *app_env, "--env", "HOME=/tmp", "--env", "PYTHONPATH=/repo:/repo/src:/tmp/deps" +
@@ -424,6 +453,12 @@ class DemoRuntime:
             try:
                 if goal["kind"] == "http":
                     self.docker("exec", "-d", app, *command)
+                    if "browser" in goal:
+                        url = "http://127.0.0.1:8000" + goal["requests"][0]["path"]
+                        raw = self.docker("run", "--rm", "--network", "container:" + app, *LIMITS, *BROWSER_MOUNTS,
+                                          "--env", "HOME=/tmp", "--entrypoint", "python", self.image("chromium"), "-I",
+                                          "/check/web_trial.py", "measure", url, json.dumps(goal["browser"]), timeout=40)
+                        return [json.loads(raw)]
                     raw = self.docker("run", "--name", self.sandbox.name + "-probe", "--network", "container:" + app,
                                       *LIMITS, *TOOL_MOUNT, self.image("python"), "python", "-I", TOOL_FILE, "probe",
                                       str(goal["port"]), json.dumps(goal["requests"]), timeout=95)
@@ -436,16 +471,28 @@ class DemoRuntime:
                 detail = self.docker("exec", app, "sh", "-c", "tail -c 1500 /tmp/demo.err 2>/dev/null || true")
                 raise replay.RuntimeFailure(str(exc)[-1100:] + "\n" + detail) from exc
         with phase("capture"):
-            if goal["kind"] == "png":
-                size = int(self.docker("exec", app, "sh", "-ec", "wc -c < /tmp/result.png"))
-                require(0 < size <= 72 * 1024, "PNG 产物须小于 72 KiB。")
+            if goal["kind"] in {"png", "pptx"}:
+                kind = goal["kind"]
+                path = "/tmp/result." + kind
+                size = int(self.docker("exec", app, "sh", "-ec", f"wc -c < {path}"))
+                limit = presentation.MAX_BYTES if kind == "pptx" else 72 * 1024
+                require(0 < size <= limit, f"{kind.upper()} 产物超出 {limit} 字节上限。")
                 data = bytearray()
                 for index in range((size + 6143) // 6144):
                     chunk = self.docker("exec", app, "sh", "-ec",
-                                        f"dd if=/tmp/result.png bs=6144 skip={index} count=1 2>/dev/null | base64")
+                                        f"dd if={path} bs=6144 skip={index} count=1 2>/dev/null | base64")
                     data.extend(base64.b64decode("".join(chunk.split()), validate=True))
-                require(len(data) == size, "读取的 PNG 大小发生变化。")
-                return [png_observation(bytes(data))]
+                require(len(data) == size, "读取的产物大小发生变化。")
+                if kind == "png":
+                    return [png_observation(bytes(data))]
+                row = presentation.inspect(bytes(data))
+                folder = self.worker / "results"
+                folder.mkdir(exist_ok=True)
+                output = folder / (row["pptx_sha256"] + ".pptx")
+                partial = output.with_suffix(".partial")
+                partial.write_bytes(data)
+                partial.replace(output)
+                return [row]
             path = "/tmp/result.txt" if goal["kind"] == "file" else "/tmp/demo.stdout"
             encoded = self.docker("exec", app, "sh", "-ec", 'test "$(wc -c < "$1")" -le 8000 && base64 "$1"', "capture", path)
             raw = base64.b64decode("".join(encoded.split()), validate=True).decode("utf-8")

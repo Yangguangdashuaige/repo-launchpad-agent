@@ -3,6 +3,8 @@ import base64
 import difflib
 import hashlib
 import json
+import re
+from urllib.parse import quote
 from pathlib import PurePosixPath
 from typing import TypedDict
 
@@ -24,6 +26,18 @@ def text_field(value, limit):
     return value
 
 
+def browser_steps(steps):
+    require(isinstance(steps, list) and 1 <= len(steps) <= 6, "页面需要 1–6 个交互操作。")
+    result = []
+    for step in steps:
+        require(isinstance(step, dict) and step.get("action") in ("fill", "press", "click"), "无效的页面操作。")
+        action = {"action": step["action"], "selector": text_field(step.get("selector"), 300)}
+        if step["action"] != "click":
+            action["value"] = text_field(step.get("value"), 500)
+        result.append(action)
+    return result
+
+
 def inspect_source(source):
     paths = sorted(p.relative_to(source).as_posix() for p in source.rglob("*") if p.is_file())
     def rank(path):
@@ -37,7 +51,12 @@ def inspect_source(source):
     ordered = sorted((p for p in paths if not {"node_modules", "__pycache__"}.intersection(p.split("/"))
                       and not any(p.startswith(env + "/") for env in environments)), key=rank)
     documents = read_files(source, ordered[:12], paths)
-    return {"paths": ordered[:400], "documents": documents, "listings": {}}
+    pages = [p for p in ordered if p.lower().endswith((".html", ".htm")) and (source / p).stat().st_size <= 2097152]
+    pages.sort(key=lambda p: (not p.endswith(".bento.html") and not p.startswith(("demo/", "examples/", "tools/")),
+                              not p.lower().endswith("/index.html"), p.count("/"), p))
+    package_roots = [str(PurePosixPath(p).parent) for p in ordered if PurePosixPath(p).name == "package.json"]
+    return {"paths": ordered[:400], "documents": documents, "listings": {}, "page_candidates": pages[:70],
+            "npm_package_roots": package_roots[:100]}
 
 
 def read_files(source, requested, known):
@@ -53,6 +72,9 @@ def read_files(source, requested, known):
         require(path.resolve().is_relative_to(source.resolve()) and not path.is_symlink(), "证据路径无效。")
         with path.open("rb") as stream:
             chunk = stream.read(4800)
+            if path.stat().st_size > 4800 and path.suffix.lower() in (".py", ".js", ".mjs", ".html", ".sh"):
+                stream.seek(-1600, 2)
+                chunk = chunk[:3200] + b"\n... [excerpt] ...\n" + stream.read(1600)
         if b"\x00" not in chunk:
             docs[name] = chunk.decode("utf-8", "replace")
     return docs
@@ -63,11 +85,17 @@ def validate_goals(reply, evidence):
     require(isinstance(goals, list) and 1 <= len(goals) <= 3, "需要一至三个独立演示场景。")
     result = []
     for g in goals:
-        require(isinstance(g, dict) and g.get("kind") in ("cli", "file", "png", "http"), "未知产物类型。")
+        require(isinstance(g, dict) and g.get("kind") in ("cli", "file", "png", "http", "pptx"), "未知产物类型。")
         item = {k: text_field(g.get(k), limit) for k, limit in (
             ("title", 180), ("source", 300), ("quote", 500), ("expect", 650))}
-        require(item["quote"] in evidence["documents"].get(item["source"], ""), "验收目标须引用实际读取的项目文件。")
+        observed_page = evidence.get("inspected_pages", {}).get(item["source"], {})
+        require(item["quote"] in evidence["documents"].get(item["source"], "") or
+                item["source"] == g.get("page") and item["quote"] in observed_page.get("body", ""),
+                "验收目标须引用已读取的源码，或同一页面实际可见的文本。")
         item["kind"] = g["kind"]
+        if item["kind"] == "file" and re.search(r"pptx|PowerPoint", item["title"], re.I):
+            require(g.get("text_output") is True and not re.search(r"导出|生成|export|create", item["title"], re.I),
+                    "file 仅能交付 UTF-8 文本。演示导出 PowerPoint 应使用 pptx 并核验幻灯片正文。")
         demo_entry.bind(item, g, evidence["documents"])
         sample = g.get("input", "")
         require(isinstance(sample, str) and len(sample) <= 4000, "输入过长。")
@@ -89,6 +117,23 @@ def validate_goals(reply, evidence):
                 text_field(value, 2048)
             item["checks"].append({op: value})
         if item["kind"] == "http":
+            if g.get("page") or g.get("browser"):
+                page = g.get("page")
+                inspection = evidence.get("inspected_pages", {}).get(page, {})
+                require(inspection.get("controls"), "请先用 inspect_page 读取实际页面控件，再制定交互验收。")
+                browser = g.get("browser")
+                require(isinstance(browser, dict) and browser.get("read") in ("text", "value"),
+                        "页面验收需要 steps、selector、read。")
+                check = item["checks"][0]
+                op = "equals" if browser["read"] == "value" else "contains"
+                require(len(item["checks"]) == 1 and op in check, "页面的 value 使用 equals，text 使用 contains。")
+                steps = browser_steps(browser.get("steps"))
+                item.update(page=page, browser={"steps": steps, "selector": text_field(browser.get("selector"), 300),
+                            "read": browser["read"], "expected": check[op]}, port=8000,
+                            requests=[{"path": "/" + quote(page), "method": "GET", "status": 200}])
+                require(replay.local_asset_path(item["requests"][0]["path"]), "页面入口路径过长。")
+                result.append(item)
+                continue
             port, requests = g.get("port"), g.get("requests")
             require(type(port) is int and 1 <= port <= 65535 and isinstance(requests, list)
                     and len(requests) == len(checks), "请求数须与断言数对应。")
@@ -117,6 +162,12 @@ def assertions(goal, rows):
             return False
         if goal.get("entrypoint") and row.get("invocation", {}).get("entrypoint") != goal["entrypoint"]:
             return False
+        if goal.get("browser") and (row.get("actions") != len(goal["browser"]["steps"])
+                                    or row.get("initial") == output):
+            return False
+        if goal["kind"] == "pptx" and (not re.fullmatch(r"[0-9a-f]{64}", row.get("pptx_sha256", ""))
+                                      or not row.get("slides")):
+            return False
         if "contains" in check and check["contains"] not in output:
             return False
         if row.get("excerpt") and "contains" not in check:
@@ -144,14 +195,18 @@ class TransientUnavailable(ProviderUnavailable):
 
 def ask(model, role, prompt, context, validate):
     feedback = ""
+    previous = {}
     for attempt in range(3):
         try:
-            answer = model.ask(role, prompt, {**context, "correction": feedback})
+            answer = model.ask(role, prompt, {**context, **previous, "correction": feedback})
         except (ModelPayloadError, TransientModelError) as exc:
             feedback = str(exc)
             if isinstance(exc, TransientModelError):
                 if attempt == 2:
-                    raise TransientUnavailable(feedback) from exc
+                    raise TransientUnavailable("模型服务连续重试后仍不可用。" + feedback) from exc
+                timeout = getattr(model, "timeout", None)
+                if "超时" in feedback and isinstance(timeout, (int, float)) and timeout < 150:
+                    model.timeout = min(150, timeout + 30)
                 notice = getattr(model, "on_retry", None)
                 if notice:
                     notice("model", attempt + 1, feedback)
@@ -160,8 +215,11 @@ def ask(model, role, prompt, context, validate):
             raise ProviderUnavailable(str(exc)) from exc
         try:
             return validate(answer)
+        except (Cancelled, ProviderUnavailable):
+            raise
         except (LaunchError, TypeError, ValueError, KeyError) as exc:
             feedback = str(exc)
+            previous = {"previous_proposal": answer} if len(json.dumps(answer)) <= 8000 else {}
     raise LaunchError("Agent 输出未通过校验：" + feedback)
 
 
@@ -170,12 +228,23 @@ Cover independent explicit user requirements in separate goals. Prefer a real en
 sample data or use bundled examples. Return {goals:[{title,source,quote,expect,kind,input,checks,port?,requests?}]}.
 title and expect in Chinese. source is a supplied filename, quote a literal substring. input is the exact UTF-8 content
 of /input/sample.txt. kind cli captures stdout, file captures /tmp/result.txt, http makes real local requests.
+For slide export use kind pptx, /tmp/result.pptx, checking actual slide text. file is only UTF-8.
 For an image-producing library prefer kind png, actual file /tmp/result.png, with "checks":[{"dimensions":[width,height]}].
 Keep image under 72 KiB. Include the subject and operation in expect so the reviewer can inspect the real recipe.
 Each check is {equals:string}, {contains:string}, or {json_equals:any}. CLI/file need exactly one check.
 For HTTP choose the project's actual port and requests [{method,path,status,body?:string}] and one corresponding
 functional assertion per response. For counters observe at least two successive values. Assert business output, not
 health/help/import success. Do not invent routes. The plan freezes the assertion before the implementation is written.
+For a direct CLI declare input_mode stdin, file, or argv based on how it consumes the sample. For Node monorepos
+identify the working package with package.json, provide npm_dir and npm_dev if a build tool is required.
+When requirements are blank and the repository itself includes a representative runnable user-facing HTML app,
+prefer interacting with that app. Request {inspect_page:"exact path from page_candidates"} to see its real controls.
+Optionally include steps:[{action:"click",selector:"..."}] in an inspect_page request to explore a panel before selecting its output.
+For an inspected app use kind http, page, browser:{steps:[{action:"fill"|"click"|"press",selector,value?}],
+selector,read:"value"|"text"}, checks:[{equals:"changed field value"}] or [{contains:"changed text"}].
+Use unique actual Playwright selectors and measure the result in a different element from the input you filled.
+For a complex UI an actual navigation, add-slide operation, or opening a functional panel and checking its
+previously hidden contents is preferable to guessing generic input selectors. Use button[title^="..."] for titled controls.
 For a direct repository CLI, read the executable and return entrypoint (exact file path). For Python Playwright
 Chromium return capability:"chromium". For SDK usage cite the real module. Consider capability probe results before
 choosing an optional scenario. Explicit requirements must survive an unavailable capability.
@@ -208,10 +277,32 @@ or installation failure happened before repository code ran: address those packa
 Try equivalent documented local modes and generated fixtures before declaring anything unavailable."""
 
 
-def consult(model, role, prompt, context, source, evidence, validate):
+def consult(model, role, prompt, context, source, evidence, validate, inspect_page=None, save_evidence=None, inspection_budget=4):
     known_files = None
+    def observations():
+        docs = evidence["documents"]
+        goal = context.get("goal", {})
+        names = [goal.get("source"), goal.get("entrypoint"), *list(docs)[:2], *reversed(docs)]
+        selected = {}
+        remaining = 32000
+        for name in names:
+            if name in docs and name not in selected and remaining > 0:
+                selected[name] = docs[name][:remaining]
+                remaining -= len(selected[name])
+        return {**context, **evidence, "documents": selected}
     def interpret(value):
         nonlocal known_files
+        if isinstance(value, dict) and "inspect_page" in value and inspect_page:
+            name = value["inspect_page"]
+            require(isinstance(name, str) and name in evidence["page_candidates"], "请选择候选列表中的真实页面。")
+            try:
+                probe = {"steps": browser_steps(value["steps"])} if "steps" in value else None
+                info = inspect_page(source, name, probe)
+            except Cancelled:
+                raise
+            except (LaunchError, replay.RuntimeFailure, OSError, ValueError) as exc:
+                info = {"error": str(exc)[-500:]}
+            return {"page": {name: info}}
         if isinstance(value, dict) and "list" in value:
             name = text_field(value["list"], 300)
             path = source / name
@@ -224,18 +315,38 @@ def consult(model, role, prompt, context, source, evidence, validate):
         if isinstance(value, dict) and "read" in value:
             if known_files is None:
                 known_files = {p.relative_to(source).as_posix() for p in source.rglob("*") if p.is_file() and not p.is_symlink()}
+            names = value["read"]
+            if isinstance(names, list) and 1 <= len(names) <= 12 and all(isinstance(n, str) for n in names):
+                names = [n.removeprefix("/repo/").removeprefix("./") for n in names]
+                absent = [n for n in names if n not in known_files]
+                if absent:
+                    found = [n for n in names if n in known_files]
+                    return {"read": read_files(source, found, known_files) if found else {},
+                            "absent": {n[:300]: difflib.get_close_matches(n[:300], known_files, n=3) for n in absent}}
             return {"read": read_files(source, value["read"], known_files)}
         return {"answer": validate(value)}
-    for _ in range(4):
-        reply = ask(model, role, prompt, {**context, **evidence}, interpret)
+    for _ in range(inspection_budget):
+        reply = ask(model, role, prompt, observations(), interpret)
         if "answer" in reply:
             return reply["answer"]
         if "listing" in reply:
             evidence["listings"].update(reply["listing"])
+        elif "page" in reply:
+            evidence.setdefault("inspected_pages", {}).update(reply["page"])
+            evidence["documents"].update(read_files(source, list(reply["page"]), list(reply["page"])))
         else:
-            evidence["documents"].update(reply["read"])
-    return ask(model, role, prompt + " The inspection budget is complete. Return your final answer now using the documents already read.",
-               {**context, **evidence}, validate)
+            if reply.get("absent"):
+                evidence.setdefault("missing_paths", {}).update(reply["absent"])
+            for name, content in reply["read"].items():
+                evidence["documents"].pop(name, None)
+                evidence["documents"][name] = content
+        if save_evidence:
+            save_evidence()
+    final = observations()
+    final.pop("listings", None)
+    final.pop("paths", None)
+    return ask(model, role, prompt + " Inspection complete. Return your final answer now using the observed documents/pages. "
+               "Use the smallest functional sample and concise checks.", final, validate)
 
 
 def recipe_or_condition(value, goal=None):
@@ -249,8 +360,14 @@ def recipe_or_condition(value, goal=None):
         require(value.get("runtime") == goal["capability"], "该场景需要运行环境 " + goal["capability"])
     if goal.get("entrypoint"):
         script, argv = demo_entry.invocation(goal, value)
-        recipe = validate_recipe({**value, "script": script})
+        recipe = validate_recipe({**value, **{k: goal[k] for k in ("npm_dir", "npm_dev") if k in goal}, "script": script})
+        if goal.get("python_packages") and recipe["runtime"] in ("python", "chromium"):
+            names = {re.split("[=~<>]", p)[0].lower().replace("_", "-") for p in recipe["packages"]}
+            declared = [p for p in goal["python_packages"] if re.split("[=~<>]", p)[0].lower().replace("_", "-") not in names]
+            recipe = validate_recipe({**recipe, "packages": [*recipe["packages"], *declared]})
         recipe.update(entrypoint=goal["entrypoint"], argv=argv)
+        if goal.get("input_mode") or value.get("input_mode"):
+            recipe["input_mode"] = goal.get("input_mode") or value["input_mode"]
         return recipe
     return validate_recipe(value)
 
@@ -339,21 +456,39 @@ def run_goal(goal, source, fixture, model, runtime, evidence, history, save, sto
     def plan(_):
         stop()
         with observe("graph.demo_recipe", parent=parent):
+            if goal.get("browser"):
+                if history and history[-1].get("phase") == "execution":
+                    return {"status": "exhausted", "reason": "相同页面操作已失败：" + history[-1]["reason"][-800:]}
+                return {"recipe": {**validate_recipe({"runtime": "python", "script":
+                    "exec python -I /opt/launchpad-tool.py static"}), "static_page": goal["page"]},
+                    "status": "run", "rows": [], "reason": ""}
+            earlier = checkpoint.get("previous_rounds", [])
+            recent = ((earlier[-1] if earlier else []) + history)[-3:]
+            proposal = demo_entry.dependency_repair(goal, recent[-1]) if recent else None
+            if proposal:
+                repaired = recipe_or_condition(proposal, goal)
+                if repaired != recent[-1]["recipe"] and not any(a["recipe"] == repaired for a in history):
+                    return {"recipe": repaired, "status": "run", "rows": [], "reason": ""}
             if (history and not goal.get("entrypoint") and not goal.get("capability")
                     and not history[-1]["observed"] and history[-1].get("runtime_version") != runtime.revision):
                 return {"recipe": validate_recipe(history[-1]["recipe"]), "status": "run", "rows": [], "reason": ""}
-            previous = checkpoint.get("previous_rounds", [])
-            recent = ((previous[-1] if previous else []) + history)[-3:]
             prompt = IMPLEMENT
             if goal.get("entrypoint"):
                 prompt = """Prepare the invocation of the frozen repository CLI in goal.entrypoint. Read its argument
-parser if needed. Return {runtime,entry_args:[literal argv strings],input_name,packages:[]}. For capability chromium
+parser if needed. Return {runtime,entry_args:[literal argv strings],input_mode,input_name,packages:[],npm_dir?,npm_dev?}.
+For stdin use no input argument. For argv use {value}. For a Node monorepo declare the directory of the required
+package.json and npm_dev:true when it needs build tooling. For pptx use {output}, the worker verifies Open XML.
+entry_args contains ONLY options/positional arguments after the interpreter and module/script. Check pyproject.toml
+for real Python runtime/optional dependencies of the operation, and preserve required packages on repair.
+For capability chromium
 use runtime chromium, with Python Playwright and its matching browser already available. Use {input} and {output}
 as individual argv strings for the staged sample and output file. Select an appropriate input filename extension.
 Omit script: the worker directly invokes the repository entry. Do not implement another renderer. You can request
 {read:[path]} or return {blocked:"sample",reason} or {unsupported:reason} if genuinely necessary."""
                 recent = [{"phase": a.get("phase"), "reason": a["reason"][-900:], "observed": [],
-                           "argv": a.get("recipe", {}).get("argv", [])} for a in recent]
+                           "argv": a.get("recipe", {}).get("argv", []),
+                           "packages": a.get("recipe", {}).get("packages", []),
+                           "npm_dir": a.get("recipe", {}).get("npm_dir")} for a in recent]
             recipe = consult(model, "You are the deployment agent for an isolated demo.", prompt,
                              {"goal": goal, "previous_attempts": [
                                  {**h, "observed": [{k: v for k, v in r.items() if k != "png"}
@@ -387,6 +522,8 @@ in {passed:false,reason:Chinese concrete next action}. Never ask for private cre
     def execute(state):
         stop()
         with observe("graph.demo_execute", parent=parent) as span:
+            span.add(input_mode=state["recipe"].get("input_mode"), kind=goal["kind"],
+                     browser_actions=len(goal.get("browser", {}).get("steps", [])))
             (fixture / "run.sh").write_bytes(state["recipe"]["script"].replace("\r\n", "\n").encode())
             try:
                 rows = runtime.execute(state["recipe"], goal, source, fixture)
@@ -477,11 +614,71 @@ def run(model, runtime, worker, requirement, memory, record, stop):
     source = worker / "source"
     evidence = inspect_source(source)
     evidence["available_images"] = runtime.inventory()
+    old_goals = memory.get("demo_goals", [])
+    old_row = memory.get("demo_results", {}).get("1", {})
+    previous = old_row.get("previous_rounds", [])
+    if (not requirement.strip() and len(old_goals) == 1 and old_goals[0].get("browser") and previous
+            and not old_row.get("attempts") and not memory.get("superseded_browser_goal")):
+        memory["superseded_browser_goal"] = {"goal": old_goals[0], "result": old_row}
+        del memory["demo_goals"], memory["demo_results"]
+        record("core_planning")
     if "demo_goals" not in memory:
+        record("core_planning")
         with observe("graph.demo_discovery"):
+            saved = memory.get("research_evidence", {})
+            reads = saved.get("read_steps", 3 if saved else 0)
+            for filename in saved.get("files", []):
+                evidence["documents"].update(read_files(source, [filename], {filename}))
+            evidence["listings"].update(saved.get("listings", {}))
+            evidence["inspected_pages"] = saved.get("inspected_pages", {})
+            evidence["missing_paths"] = saved.get("missing_paths", {})
+            def save_evidence():
+                nonlocal reads
+                reads += 1
+                memory["research_evidence"] = {"files": list(evidence["documents"]), "listings": evidence["listings"],
+                                               "inspected_pages": evidence["inspected_pages"], "read_steps": reads,
+                                               "missing_paths": evidence["missing_paths"]}
+                record("core_planning")
+            def validate(value):
+                goals = validate_goals(value, evidence)
+                for goal, raw in zip(goals, value["goals"]):
+                    if goal.get("browser"):
+                        try:
+                            runtime.inspect_page(source, goal["page"], goal["browser"])
+                        except replay.RuntimeFailure as exc:
+                            raise LaunchError("冻结前的页面操作未通过，修正选择器和预期值：" + str(exc)[-950:]) from exc
+                    path = goal.get("entrypoint", "")
+                    if not path.endswith((".js", ".mjs", ".cjs")):
+                        continue
+                    package = raw.get("npm_dir")
+                    if package is None:
+                        hint = re.search(r"\b([A-Za-z0-9_.-]+(?:/[A-Za-z0-9_.-]+)*)/node_modules\b",
+                                         evidence["documents"].get(path, ""))
+                        package = hint[1] if hint else None
+                    if package is not None:
+                        checked = validate_recipe({"runtime": "node", "script": "true", "npm_dir": package,
+                                                   "npm_dev": raw.get("npm_dev", True)})
+                        require((source / checked["npm_dir"] / "package.json").is_file(), "选定的依赖目录缺少 package.json。")
+                        goal.update(npm_dir=checked["npm_dir"], npm_dev=checked.get("npm_dev", False))
+                        if goal["kind"] == "pptx":
+                            cache = memory.setdefault("node_environment_probes", {})
+                            key = json.dumps([goal["npm_dir"], goal["npm_dev"], runtime.revision])
+                            if key not in cache:
+                                record("core_environment")
+                                try:
+                                    cache[key] = runtime.probe_node_package(source, goal["npm_dir"], goal["npm_dev"])
+                                except (replay.RuntimeFailure, OSError, PhaseFailure) as exc:
+                                    detail = "冻结前准备 npm 环境失败：" + str(exc)[-650:]
+                                    if any(w in str(exc).lower() for w in ("timeout", "timed out", "exceeded", "econnreset", "eai_again")):
+                                        raise TransientUnavailable(detail) from exc
+                                    raise LaunchError(detail) from exc
+                                save_evidence()
+                return goals
             def discover():
                 return consult(model, "You are the repository research agent.", DISCOVER,
-                               {"requirement": requirement}, source, evidence, lambda value: validate_goals(value, evidence))
+                               {"requirement": requirement, "prior_browser_error": str(
+                                   memory.get("superseded_browser_goal", {}).get("result", {}).get("reason", ""))[-650:]},
+                               source, evidence, validate, runtime.inspect_page, save_evidence, max(0, 4 - reads))
             goals = discover()
             if any(g.get("capability") == "chromium" for g in goals):
                 record("capability_probe")
@@ -508,8 +705,8 @@ def run(model, runtime, worker, requirement, memory, record, stop):
         for path in (goal.get("source"), goal.get("entrypoint")):
             if path and path not in evidence["documents"]:
                 evidence["documents"].update(read_files(source, [path], {path}))
-        if not goal.get("entrypoint"):
-            demo_entry.bind(goal, goal, evidence["documents"])
+        demo_entry.bind(goal, goal, evidence["documents"])
+        demo_entry.bind_package(goal, source)
         if row["attempts"] and row["attempts"][-1]["passed"]:
             row.update(status="passed", reason=row["attempts"][-1]["reason"])
             continue

@@ -70,7 +70,7 @@ class PublicRepository:
             sha = (ref.get("object") or {}).get("sha", "")
         require(isinstance(sha, str) and SHA.fullmatch(sha), "无法固定默认分支提交。仓库可能为空，或 GitHub API 暂时不可用。")
         license_info = metadata.get("license") or {}
-        return {"commit": sha, "description": metadata.get("description") or "", "language": metadata.get("language") or "",
+        return {"commit": sha, "size_kib": metadata.get("size", 0), "description": metadata.get("description") or "", "language": metadata.get("language") or "",
                 "license": license_info.get("spdx_id") or ""}
 
     def file(self, endpoint, sha, stop):

@@ -291,7 +291,7 @@ class DemoRuntime:
                         self.docker(*pip, "--no-index", *packages, timeout=30)
                     except replay.RuntimeFailure as exc:
                         spec = missing_requirement(str(exc))
-                        if not spec or spec in fetched or (spec in packages and spec not in seeds):
+                        if not spec or spec in fetched:
                             break
                         if fetched and (len(fetched) >= 48 or time.monotonic() >= deadline):
                             span.add(response_items=len(fetched), outcome="batch_saved")

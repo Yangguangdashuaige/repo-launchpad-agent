@@ -1,0 +1,49 @@
+{
+  "cases": [
+    {
+      "repo": "un33k/python-slugify",
+      "category": "python",
+      "commit": "1993bc32d58d5ef1d4dcd3aaf740369c9671cdb2",
+      "size_kib": 636,
+      "description": "Returns unicode slugs",
+      "language": "Python",
+      "license": "MIT"
+    },
+    {
+      "repo": "scrapinghub/dateparser",
+      "category": "python",
+      "commit": "d143c870725da7f8fed382cd180c18fa00a0b61b",
+      "size_kib": 6648,
+      "description": "python parser for human readable dates",
+      "language": "Python",
+      "license": "BSD-3-Clause"
+    },
+    {
+      "repo": "tsutsu3/linkify-it-py",
+      "category": "python",
+      "commit": "78fd37dcb1b14006871002880e9cf04d1d5fcd2c",
+      "size_kib": 181,
+      "description": "Links recognition library with full unicode support ",
+      "language": "Python",
+      "license": "NOASSERTION"
+    },
+    {
+      "repo": "qix-/color-convert",
+      "category": "node",
+      "commit": "5c106a633b5cd2de554d9c287ad31f9eeca7a271",
+      "size_kib": 168,
+      "description": "Plain color conversion functions in JavaScript",
+      "language": "JavaScript",
+      "license": "MIT"
+    },
+    {
+      "repo": "rspeer/python-ftfy",
+      "category": "python",
+      "commit": "42add4de3948b709a5f23f1d82631cf267b3c92a",
+      "size_kib": 1709,
+      "description": "Fixes mojibake and other glitches in Unicode text, after the fact.",
+      "language": "Python",
+      "license": "NOASSERTION"
+    }
+  ]
+}

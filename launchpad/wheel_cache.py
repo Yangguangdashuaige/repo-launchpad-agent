@@ -96,16 +96,38 @@ def registry_metadata(opener, name, constraint):
     limit = 4_000_000
     with opener.open(path, timeout=8) as response:
         length = int(getattr(response, "headers", {}).get("Content-Length", 0))
-        if pin or length <= limit:
+        if pin or 0 < length <= limit:
             return json.loads(response.read(limit))
         # PyPI puts info before releases. Decode just that object and close the large response.
-        head = response.read(256 * 1024).decode("utf-8", errors="ignore")
-        prefix = re.match(r'\s*\{\s*"info"\s*:\s*', head)
-        if not prefix:
+        head = bytearray()
+        info = None
+        while len(head) < 256 * 1024:
+            chunk = response.read(16 * 1024)
+            if not chunk:
+                return json.loads(head)
+            head.extend(chunk)
+            if not length and len(chunk) < 16 * 1024:
+                try:
+                    return json.loads(head)
+                except json.JSONDecodeError:
+                    pass
+            text = head.decode("utf-8", errors="ignore")
+            prefix = re.match(r'\s*\{\s*"info"\s*:\s*', text)
+            if not prefix:
+                break
+            try:
+                info, _ = json.JSONDecoder().raw_decode(text, prefix.end())
+                break
+            except json.JSONDecodeError:
+                continue
+        if not isinstance(info, dict):
+            if not length:
+                return json.loads(head + response.read(limit - len(head)))
             raise ValueError("Registry index exceeds metadata budget")
-        info, _ = json.JSONDecoder().raw_decode(head, prefix.end())
         version = info["version"]
         if not re.fullmatch(r"[A-Za-z0-9.+!-]{1,80}", version) or version not in constraint:
+            if not length:
+                return json.loads(head + response.read(limit - len(head)))
             raise ValueError("Latest release outside requested range")
     with opener.open(f"{base}/{version}/json", timeout=8) as response:
         return json.loads(response.read(limit))
@@ -233,6 +255,9 @@ def seed(cache, requirements, architecture, stop, *, max_file_mb=32, byte_budget
                         pass
             finally:
                 partial.unlink(missing_ok=True)
-        except (OSError, ValueError, KeyError, IncompleteRead):
+        except (OSError, ValueError, KeyError, IncompleteRead) as exc:
+            with observe("demo.wheel_lookup", artifact=name, error_type=type(exc).__name__,
+                         reason_code="wheel_registry_read", outcome="unavailable"):
+                pass
             continue  # The isolated Linux downloader is an independent fallback.
     return saved

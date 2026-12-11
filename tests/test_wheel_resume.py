@@ -104,6 +104,13 @@ class WheelResumeTests(unittest.TestCase):
         self.assertEqual(data["info"]["version"], "2.3")
         self.assertEqual(opener.open.call_args.args[0], "https://pypi.org/pypi/example/2.3/json")
 
+    def test_chunked_registry_history_is_readable_without_a_content_length(self):
+        from pip._vendor.packaging.specifiers import SpecifierSet
+        head = io.BytesIO(b'{"info":{"version":"3.2"},"releases":{' + b" " * 96_000)
+        opener = Mock()
+        opener.open.side_effect = [head, io.BytesIO(b'{"info":{"version":"3.2"},"urls":[]}')]
+        self.assertEqual(wheel_cache.registry_metadata(opener, "example", SpecifierSet())["info"]["version"], "3.2")
+
     def test_download_timeout_reuses_the_recipe_without_another_model_plan(self):
         with tempfile.TemporaryDirectory() as tmp:
             folder = Path(tmp)

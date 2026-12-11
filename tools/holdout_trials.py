@@ -11,7 +11,6 @@ import zipfile
 
 ROOT = Path(__file__).resolve().parents[1]
 MANIFEST = ROOT / "tools" / "holdout-v013.json"
-CASES = json.loads(MANIFEST.read_text(encoding="utf-8"))["cases"]
 
 
 def measure(store, job, commit):
@@ -37,9 +36,8 @@ def measure(store, job, commit):
                 observed=observed, delivered=verified)
 
 
-def run_one(args):
+def run_one(args, case):
     arm, index = args.arm, args.index
-    case = CASES[index]
     sys.path.insert(0, str(args.baseline if arm == "base" else ROOT))
     from launchpad.dependencies import activate_local
     activate_local(ROOT)
@@ -60,6 +58,8 @@ def run_one(args):
         tmp.replace(state)
     if state.exists():
         record = json.loads(state.read_text(encoding="utf-8"))
+        if (record["repo"], record["commit"]) != (case["repo"], case["commit"]):
+            raise ValueError("This label and index already refer to another frozen repository")
     else:
         if args.recover:
             raise ValueError("First round missing")
@@ -123,6 +123,7 @@ def summary(label):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--manifest", type=Path, default=MANIFEST, help="JSON file with frozen repository cases")
     parser.add_argument("--baseline", type=Path, help="export of the baseline source revision")
     parser.add_argument("--summary", action="store_true", help="summarize saved trials without running new jobs")
     parser.add_argument("--label", default="holdout013")
@@ -136,26 +137,28 @@ def main():
     if args.summary:
         summary(args.label)
         return
+    args.manifest = args.manifest.resolve()
+    cases = json.loads(args.manifest.read_text(encoding="utf-8"))["cases"]
     if args.baseline is None:
         parser.error("Pass --baseline with an exported baseline source directory")
     args.baseline = args.baseline.resolve()
     if not (args.baseline/"launchpad"/"engine.py").is_file():
         parser.error("Baseline export missing")
     if args.arm:
-        if args.index is None or not 0 <= args.index < len(CASES):
+        if args.index is None or not 0 <= args.index < len(cases):
             parser.error("Invalid case index")
-        run_one(args)
+        run_one(args, cases[args.index])
         return
     def pair(index):
         for arm in (("base","new") if index%2==0 else ("new","base")):
             call = [sys.executable,"-X","utf8",__file__,"--baseline",str(args.baseline),"--label",args.label,
-                    "--index",str(index),"--arm",arm]
+                    "--manifest",str(args.manifest),"--index",str(index),"--arm",arm]
             if recovery:
                 call.append("--recover")
             subprocess.run(call,check=True,cwd=ROOT)
     for recovery in (False, True):
         with ThreadPoolExecutor(max_workers=args.workers) as pool:
-            list(pool.map(pair,range(len(CASES))))
+            list(pool.map(pair,range(len(cases))))
 
 
 if __name__=="__main__":

@@ -8,7 +8,7 @@ from urllib.parse import quote
 from pathlib import PurePosixPath
 from typing import TypedDict
 
-from . import demo_entry, replay
+from . import demo_entry, planning_evidence, replay
 from .agents import ModelPayloadError, TransientModelError
 from .demo_runtime import validate_recipe
 from .demo_phases import PhaseFailure, attempts_used, budget
@@ -55,7 +55,12 @@ def inspect_source(source):
     pages.sort(key=lambda p: (not p.endswith(".bento.html") and not p.startswith(("demo/", "examples/", "tools/")),
                               not p.lower().endswith("/index.html"), p.count("/"), p))
     package_roots = [str(PurePosixPath(p).parent) for p in ordered if PurePosixPath(p).name == "package.json"]
-    return {"paths": ordered[:400], "documents": documents, "listings": {}, "page_candidates": pages[:70],
+    options = planning_evidence.candidates(source, ordered, pages)
+    for option in list(options.values())[:4]:
+        path = option["path"]
+        if path not in documents:
+            documents.update(read_files(source, [path], paths))
+    return {"paths": ordered[:400], "documents": documents, "listings": {}, "page_candidates": pages[:70], "entry_options": options,
             "npm_package_roots": package_roots[:100]}
 
 
@@ -252,6 +257,11 @@ def ask(model, role, prompt, context, validate):
 
 
 DISCOVER = """Read the pinned source and choose one representative, locally reproducible user outcome by default.
+entry_options contains candidate IDs tied to verified checkout paths. When an option fits, use entry_ref:"E1"
+(with its actual ID) on the goal; the worker fills its entry path. Choose the behavior, sample and checks yourself.
+Read a candidate's source to confirm the operation. You may choose another real entry or request more files.
+Compose entries describe service topology: trace the user operation across required services when feasible, and
+describe the scope actually tested. A declared console callable can be invoked through its real package API.
 Cover independent explicit user requirements in separate goals. Prefer a real end-to-end action. Generate neutral
 sample data or use bundled examples. Return {goals:[{title,source,quote,expect,kind,input,checks,port?,requests?}]}.
 title and expect in Chinese. source is a supplied filename, quote a literal substring. input is the exact UTF-8 content
@@ -744,11 +754,31 @@ def _run_scenarios(model, runtime, worker, requirement, memory, record, stop):
                 record("core_planning")
             checkout_paths = None
             def validate(value):
+                with observe("graph.demo_proposal") as span:
+                    goals = validate_proposal(value)
+                    span.add(response_items=len(goals), outcome="validated")
+                    return goals
+
+            def validate_proposal(value):
                 nonlocal checkout_paths
                 proposed = value.get("goals") if isinstance(value, dict) else None
                 for raw in proposed if isinstance(proposed, list) and len(proposed) <= 3 else ():
                     if not isinstance(raw, dict):
                         continue
+                    if "entry_ref" in raw:
+                        ref = raw["entry_ref"]
+                        options = evidence["entry_options"]
+                        require(isinstance(ref, str) and ref in options, f"请选择实际的 entry_ref：{list(options)}")
+                        option = options[ref]
+                        kind, path = option["kind"], option["path"]
+                        if kind in {"compiled", "library", "cli"}:
+                            require(raw.get("entry_kind", kind) == kind, f"{ref} 的 entry_kind 是 {kind}。")
+                            raw["entry_kind"] = kind
+                        field = {"cli":"entrypoint", "library":"module_path", "compiled":"module_path", "page":"page"}.get(kind)
+                        if field:
+                            require(field not in raw or repository_path(raw[field]) == path, f"{ref} 对应 {path}。")
+                            raw[field] = path
+                        raw.setdefault("source", path)
                     for key in ("source", "entrypoint", "module_path", "page"):
                         if not raw.get(key):
                             continue

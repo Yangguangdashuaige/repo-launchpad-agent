@@ -17,6 +17,43 @@ from launchpad.spec import LaunchError
 
 
 class TrialRecoveryTests(unittest.TestCase):
+    def test_planning_options_only_bind_existing_sources_and_keep_compose_context(self):
+        with tempfile.TemporaryDirectory() as folder:
+            source = Path(folder)
+            files = {"package.json": json.dumps({"bin": {"demo": "bin/run.js", "missing": "other.js"},
+                     "exports": {".": {"import": "./lib.mjs", "types": "./other.d.ts"}}}),
+                     "bin/run.js": "console.log('demo')", "lib.mjs": "export default 42",
+                     "pyproject.toml": '[project.scripts]\ntool = "widget.command:execute"',
+                     "src/widget/command.py": "def execute(): pass", "compose.yml": "services: {}",
+                     "examples/wrap.rs": "fn main() {}", "bad/package.json": "broken json"}
+            for name, body in files.items():
+                path = source / name
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_text(body, encoding="utf-8")
+            options = autonomous.inspect_source(source)["entry_options"]
+            actual = {(row["kind"], row["path"]) for row in options.values()}
+            self.assertEqual(actual, {("cli","bin/run.js"), ("library","lib.mjs"), ("library","src/widget/command.py"),
+                                      ("compose","compose.yml"), ("compiled","examples/wrap.rs")})
+
+    def test_entry_reference_keeps_the_model_selected_goal_and_repairs_conflicts(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            worker = Path(tmp)
+            source = worker / "source"
+            source.mkdir()
+            (source / "package.json").write_text('{"main":"library.mjs"}')
+            (source / "library.mjs").write_text("export const twice = x => x * 2")
+            raw = {"entry_ref": "E1", "kind": "cli", "title": "翻倍", "expect": "输出 16", "quote": "x * 2",
+                   "input": "8", "checks": [{"equals": "16"}]}
+            model = Mock()
+            model.ask.side_effect = [{"goals": [{**raw, "module_path":"other.js"}]}, {"goals": [raw.copy()]}]
+            memory = {}
+            with patch.object(autonomous, "run_goal", return_value={"status":"passed","reason":"16"}):
+                autonomous.run(model, Mock(), worker, "翻倍", memory, Mock(), Mock())
+            self.assertIn("library.mjs", model.ask.call_args.args[-1]["correction"])
+            goal = memory["demo_goals"][0]
+            self.assertEqual((goal["module_path"], goal["input"], goal["checks"]),
+                             ("library.mjs", "8", [{"equals":"16"}]))
+
     def test_planner_can_bind_a_real_file_beyond_the_initial_directory_sample(self):
         with tempfile.TemporaryDirectory() as tmp:
             worker = Path(tmp)

@@ -113,6 +113,11 @@ def managed_process(args, output, cwd, stderr=subprocess.STDOUT):
     kernel.TerminateJobObject.argtypes = (wintypes.HANDLE, wintypes.UINT)
     kernel.CloseHandle.argtypes = (wintypes.HANDLE,)
     kernel.SetInformationJobObject.argtypes = (wintypes.HANDLE, ctypes.c_int, wintypes.LPVOID, wintypes.DWORD)
+    kernel.QueryInformationJobObject.argtypes = (wintypes.HANDLE, ctypes.c_int, wintypes.LPVOID,
+                                                wintypes.DWORD, wintypes.LPDWORD)
+    class Accounting(ctypes.Structure):
+        _fields_ = [("times", ctypes.c_int64 * 4), ("page_faults", wintypes.DWORD), ("total", wintypes.DWORD),
+                    ("active", wintypes.DWORD), ("terminated", wintypes.DWORD)]
     class BasicLimits(ctypes.Structure):
         _fields_ = [("process_time", ctypes.c_int64), ("job_time", ctypes.c_int64), ("flags", wintypes.DWORD),
                     ("working_min", ctypes.c_size_t), ("working_max", ctypes.c_size_t), ("active", wintypes.DWORD),
@@ -147,6 +152,17 @@ def managed_process(args, output, cwd, stderr=subprocess.STDOUT):
                     proc.kill()
                 if proc.poll() is None:
                     proc.wait()
+                # The bootstrap may exit before descendants release their workspace handles.
+                state = Accounting()
+                deadline = time.monotonic() + 5
+                while True:
+                    if not kernel.QueryInformationJobObject(job, 1, ctypes.byref(state), ctypes.sizeof(state), None):
+                        raise ctypes.WinError(ctypes.get_last_error())
+                    if not state.active:
+                        break
+                    if time.monotonic() >= deadline:
+                        raise RuntimeFailure("Windows 子进程未及时退出，工作区仍在释放中。")
+                    time.sleep(.02)
     finally:
         kernel.CloseHandle(job)
 
@@ -188,7 +204,8 @@ def _run_command(args, timeout, cancel, cwd, call, complete_stdout):
                     # Recent BuildKit versions can append long Go stack traces
                     # after the actionable build error. Keep the actual diagnostic.
                     key = [line.strip() for line in tail.splitlines() if re.search(
-                        r"\b(error|failed|fatal|denied|timeout|unreachable)\b", line, re.I)]
+                        r"\b(error|failed|fatal|denied|timeout|timed out|unreachable)\b|"
+                        r"^\s*[\w.]+(?:Error|Exception|Timeout|ResolutionImpossible):", line, re.I)]
                     diagnostic = "\n".join(dict.fromkeys(key[-12:]))[-2_200:] if key else tail[-2_200:]
                     raise RuntimeFailure(f"{args[0]} {args[1]} exited {proc.returncode}\n{diagnostic}")
                 call.add(exit_code=0)

@@ -1,5 +1,6 @@
 import json
 import io
+import sys
 from email.message import Message
 from http.client import IncompleteRead
 from http.server import BaseHTTPRequestHandler, HTTPServer
@@ -11,12 +12,17 @@ import unittest
 from unittest.mock import Mock, patch
 from urllib.error import HTTPError
 
-from launchpad import autonomous, demo_tools, planning_evidence
+from launchpad import autonomous, demo_tools, planning_evidence, replay
 from launchpad.agents import Model, TransientModelError, read_completion
 from launchpad.spec import LaunchError
 
 
 class PlanningResumeTests(unittest.TestCase):
+    def test_dependency_traceback_keeps_terminal_exception_for_repair(self):
+        program = "print('ERROR: Exception:'); print('urllib3.exceptions.ProtocolError: peer closed'); raise SystemExit(2)"
+        with self.assertRaisesRegex(replay.RuntimeFailure, "ProtocolError: peer closed"):
+            replay.command([sys.executable, "-c", program])
+
     def test_async_http_flow_tracks_actual_id_and_polls_only_the_get(self):
         calls = []
         class Handler(BaseHTTPRequestHandler):

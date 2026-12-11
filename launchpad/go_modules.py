@@ -27,6 +27,8 @@ def prepare(worker, module, stop):
     content = checksum.read_bytes()
     root = worker / ("go-proxy-" + hashlib.sha256(content).hexdigest()[:20])
     root.mkdir(exist_ok=True)
+    root = root.resolve(strict=True)
+    require(root.parent == worker.resolve(strict=True), "Go 缓存目录须位于任务工作区。")
     files = set()
     reserved = getattr(ntpath, "isreserved", lambda part: PureWindowsPath(part).is_reserved())
     for line in content.decode().splitlines():
@@ -46,6 +48,10 @@ def prepare(worker, module, stop):
         if revision == version:
             files.update((prefix + ".info", prefix + ".zip"))
     require(len(files) <= 360, "固定依赖数量超过本轮 Go 模块准备预算。")
+    # Resolve and create each parent once before concurrent downloads inspect the same directory.
+    for parent in sorted({(root / relative).parent for relative in files}):
+        require(parent.resolve().is_relative_to(root), "Go 缓存路径无效。")
+        parent.mkdir(parents=True, exist_ok=True)
     lock = threading.Lock()
     remaining = 120 * 1024 * 1024
     deadline = time.monotonic() + 160
@@ -54,14 +60,14 @@ def prepare(worker, module, stop):
         nonlocal remaining
         stop()
         path = root / relative
-        require(path.resolve().is_relative_to(root.resolve()), "Go 缓存路径无效。")
+        require(path.resolve().is_relative_to(root), "Go 缓存路径无效。")
         if path.is_file():
             with lock:
                 remaining -= path.stat().st_size
                 require(remaining >= 0, "Go 缓存超过大小限制。")
             return
-        path.parent.mkdir(parents=True, exist_ok=True)
         partial = path.with_suffix(path.suffix + ".partial")
+        require(not partial.is_symlink() and partial.resolve().is_relative_to(root), "Go 缓存临时路径无效。")
         target = quote(relative, safe="/!+")
         for host in ("proxy.golang.org", "goproxy.cn"):
             try:

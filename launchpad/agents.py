@@ -26,6 +26,10 @@ class ModelPayloadError(LaunchError):
     """The provider responded but the model content was not usable JSON."""
 
 
+class ModelStreamDeadline(TimeoutError):
+    """The streaming response exceeded its total read budget."""
+
+
 def read_completion(response, timeout):
     if response.headers.get_content_type() != "text/event-stream":
         raw = response.read(256_001)
@@ -59,7 +63,7 @@ def read_completion(response, timeout):
             if content:
                 chunks.append(content)
             finish = choice.get("finish_reason") or finish
-    raise TimeoutError("Model stream deadline")
+    raise ModelStreamDeadline("Model stream deadline")
 
 
 class ResearchContractError(LaunchError):
@@ -106,7 +110,7 @@ class Model:
         stream = self.stream_supported and ("repository research agent" in role or "deployment agent" in role)
         def open_response():
             data = json.dumps(payload, ensure_ascii=False).encode()
-            call.add(mode="stream" if payload.get("stream") else "json", bytes=len(data))
+            call.add(mode="stream" if payload.get("stream") else "json", bytes=len(data), timeout_ms=int(self.timeout * 1000))
             request = urllib.request.Request(self.url, data=data, headers=headers)
             return urllib.request.build_opener(NoRedirect()).open(request, timeout=self.timeout)
         try:
@@ -153,8 +157,8 @@ class Model:
             if isinstance(error.reason, OSError) and not isinstance(error.reason, ssl.SSLCertVerificationError):
                 raise TransientModelError(f"模型连接暂时失败（{type(error.reason).__name__}）") from None
             raise LaunchError(f"模型连接失败（{type(error.reason).__name__}）") from None
-        except (TimeoutError, ConnectionError, ssl.SSLEOFError, IncompleteRead):
-            call.result("error", reason_code="model_transport")
+        except (TimeoutError, ConnectionError, ssl.SSLEOFError, IncompleteRead) as error:
+            call.result("error", reason_code="model_transport", error_type=type(error).__name__)
             raise TransientModelError("模型请求暂时中断或超时") from None
         except (ValueError, TypeError, KeyError, IndexError) as error:
             call.result("error", reason_code="model_response", error_type=type(error).__name__)

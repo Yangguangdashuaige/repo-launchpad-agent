@@ -1,0 +1,95 @@
+{
+  "baseline": "5ddb0c1",
+  "cases": [
+    {
+      "category": "web",
+      "repo": "jakesgordon/javascript-tetris",
+      "commit": "e5c0c42f7dac0f3514a55eff656c6e22e95d68ed",
+      "size_kib": 46,
+      "description": "A simple javascript tetris game",
+      "language": "HTML",
+      "license": "MIT"
+    },
+    {
+      "category": "web",
+      "repo": "nebez/floppybird",
+      "commit": "efd2c7f740299688e524e57bfa3f635c9b857f82",
+      "size_kib": 479,
+      "description": "in case you missed the hype 🐥",
+      "language": "JavaScript",
+      "license": "Apache-2.0"
+    },
+    {
+      "category": "cli",
+      "repo": "simonw/files-to-prompt",
+      "commit": "1b234ff6dccb2ca3e56b5c256696558fb85306dc",
+      "size_kib": 49,
+      "description": "Concatenate a directory full of files into a single prompt for use with LLMs",
+      "language": "Python",
+      "license": "Apache-2.0"
+    },
+    {
+      "category": "cli",
+      "repo": "asottile/pyupgrade",
+      "commit": "97eaba254f199451b751377c258e3a35eac9efb7",
+      "size_kib": 1265,
+      "description": "A tool (and pre-commit hook) to automatically upgrade syntax for newer versions of the language.",
+      "language": "Python",
+      "license": "MIT"
+    },
+    {
+      "category": "sdk",
+      "repo": "pallets/markupsafe",
+      "commit": "4e111271b1494995708a9e878a10829b5e10c7ba",
+      "size_kib": 1275,
+      "description": "Safely add untrusted strings to HTML/XML markup.",
+      "language": "Python",
+      "license": "BSD-3-Clause"
+    },
+    {
+      "category": "sdk",
+      "repo": "chalk/strip-ansi",
+      "commit": "622cca7b5dd4621cf85e5b517f396f94d8959d2e",
+      "size_kib": 49,
+      "description": "Strip ANSI escape codes from a string",
+      "language": "JavaScript",
+      "license": "MIT"
+    },
+    {
+      "category": "compiled",
+      "repo": "mvdan/sh",
+      "commit": "57608ce9b93bc67f34f81e24aa7531bc8be34fc0",
+      "size_kib": 7792,
+      "description": "A shell parser, formatter, and interpreter with bash and zsh support; includes shfmt",
+      "language": "Go",
+      "license": "BSD-3-Clause"
+    },
+    {
+      "category": "compiled",
+      "repo": "BurntSushi/byteorder",
+      "commit": "26fab7072f690578170fec7dc1563d8a7b0e15a6",
+      "size_kib": 301,
+      "description": "Rust library for reading/writing numbers in big-endian and little-endian.",
+      "language": "Rust",
+      "license": "Unlicense"
+    },
+    {
+      "category": "multi",
+      "repo": "dockersamples/example-voting-app",
+      "commit": "63e9150ca17af4ed05880d4245e486481f73fcb4",
+      "size_kib": 1234,
+      "description": "Example distributed app composed of multiple containers for Docker, Compose, Swarm, and Kubernetes",
+      "language": "C#",
+      "license": "Apache-2.0"
+    },
+    {
+      "category": "multi",
+      "repo": "testdrivenio/flask-celery",
+      "commit": "5c66be55b203d5a5f0522c5f535f8af121ee753c",
+      "size_kib": 15,
+      "description": "Example of how to handle background processes with Flask, Celery, and Docker",
+      "language": "Python",
+      "license": "MIT"
+    }
+  ]
+}

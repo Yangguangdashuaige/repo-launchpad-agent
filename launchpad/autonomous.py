@@ -48,7 +48,7 @@ def inspect_source(source):
         return priority, path.count("/"), path
     environments = {p.rsplit("/", 1)[0] for p in paths if "/" in p and p.endswith("/pyvenv.cfg")}
     environments.update(p.split("/conda-meta/", 1)[0] for p in paths if "/conda-meta/" in p)
-    ordered = sorted((p for p in paths if not {"node_modules", "__pycache__"}.intersection(p.split("/"))
+    ordered = sorted((p for p in paths if not {".git", "node_modules", "__pycache__"}.intersection(p.split("/"))
                       and not any(p.startswith(env + "/") for env in environments)), key=rank)
     documents = read_files(source, ordered[:12], paths)
     pages = [p for p in ordered if p.lower().endswith((".html", ".htm")) and (source / p).stat().st_size <= 2097152]
@@ -59,12 +59,20 @@ def inspect_source(source):
             "npm_package_roots": package_roots[:100]}
 
 
+def repository_path(value):
+    require(isinstance(value, str) and 0 < len(value) <= 500 and "\x00" not in value, "需要仓库相对文件路径。")
+    path = PurePosixPath(value.replace("\\", "/").removeprefix("/repo/"))
+    require(bool(path.parts) and not path.is_absolute() and ".." not in path.parts and ".git" not in path.parts
+            and ":" not in str(path), "文件须位于固定提交的源码目录内。")
+    return path.as_posix()
+
+
 def read_files(source, requested, known):
     require(isinstance(requested, list) and 1 <= len(requested) <= 12 and all(
         isinstance(p, str) and len(p) <= 500 for p in requested), "read 需要 1–12 个仓库相对文件路径。")
     docs = {}
     for name in requested:
-        name = name.removeprefix("/repo/").removeprefix("./")
+        name = repository_path(name)
         if name not in known:
             candidates = difflib.get_close_matches(name, known, n=3)
             raise LaunchError(f"固定提交没有文件 {name!r}，可选路径 {candidates}。也可直接依据已读取的 documents 作答。")
@@ -351,7 +359,7 @@ def consult(model, role, prompt, context, source, evidence, validate, inspect_pa
                 known_files = {p.relative_to(source).as_posix() for p in source.rglob("*") if p.is_file() and not p.is_symlink()}
             names = value["read"]
             if isinstance(names, list) and 1 <= len(names) <= 12 and all(isinstance(n, str) for n in names):
-                names = [n.removeprefix("/repo/").removeprefix("./") for n in names]
+                names = [repository_path(n) for n in names]
                 absent = [n for n in names if n not in known_files]
                 if absent:
                     found = [n for n in names if n in known_files]
@@ -734,15 +742,28 @@ def _run_scenarios(model, runtime, worker, requirement, memory, record, stop):
                                                "inspected_pages": evidence["inspected_pages"], "read_steps": reads,
                                                "missing_paths": evidence["missing_paths"], "probe_revision": runtime.revision}
                 record("core_planning")
+            checkout_paths = None
             def validate(value):
+                nonlocal checkout_paths
                 proposed = value.get("goals") if isinstance(value, dict) else None
                 for raw in proposed if isinstance(proposed, list) and len(proposed) <= 3 else ():
                     if not isinstance(raw, dict):
                         continue
-                    for key in ("source", "entrypoint", "module_path"):
-                        path = raw.get(key)
-                        if isinstance(path, str) and path in evidence["paths"] and path not in evidence["documents"]:
-                            evidence["documents"].update(read_files(source, [path], evidence["paths"]))
+                    for key in ("source", "entrypoint", "module_path", "page"):
+                        if not raw.get(key):
+                            continue
+                        path = raw[key] = repository_path(raw[key])
+                        if path not in evidence["documents"]:
+                            known = evidence["paths"]
+                            if path not in known:
+                                if checkout_paths is None:
+                                    checkout_paths = sorted(p.relative_to(source).as_posix() for p in source.rglob("*")
+                                                            if p.is_file() and not p.is_symlink())
+                                known = checkout_paths
+                            try:
+                                evidence["documents"].update(read_files(source, [path], known))
+                            except LaunchError as exc:
+                                raise LaunchError(f"{key}：{exc}") from exc
                     page = raw.get("page")
                     if isinstance(page, str) and page in evidence["page_candidates"] and page not in evidence["inspected_pages"]:
                         with observe("demo.inspect_controls"):

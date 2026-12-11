@@ -17,6 +17,30 @@ from launchpad.spec import LaunchError
 
 
 class TrialRecoveryTests(unittest.TestCase):
+    def test_planner_can_bind_a_real_file_beyond_the_initial_directory_sample(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            worker = Path(tmp)
+            source = worker / "source"
+            (source / "examples").mkdir(parents=True)
+            (source / "README.md").write_text("Sort sample rows.")
+            (source / "examples/sort_rows.py").write_text("def sort_rows(rows): return sorted(rows)")
+            for i in range(405):
+                (source / f"note{i}.txt").touch()
+            self.assertNotIn("examples/sort_rows.py", autonomous.inspect_source(source)["paths"])
+            goal = {"kind": "cli", "title": "排序", "source": "./README.md", "quote": "Sort sample rows.",
+                    "expect": "排序后的数字", "entry_kind": "library", "module_path": "/repo/examples/sort_rows.py",
+                    "checks": [{"equals": "1,2"}], "input": "2,1"}
+            model = Mock()
+            model.ask.return_value = {"goals": [goal]}
+            memory = {}
+            with patch.object(autonomous, "run_goal", return_value={"status": "passed", "reason": "sorted"}):
+                autonomous.run(model, Mock(), worker, "", memory, Mock(), Mock())
+            self.assertEqual(memory["demo_goals"][0]["module_path"], "examples/sort_rows.py")
+            model.ask.assert_called_once()
+            for invalid in ("/repo/../secret", "C:\\private.txt", "/outside", ".git/config"):
+                with self.subTest(invalid=invalid), self.assertRaises(LaunchError):
+                    autonomous.repository_path(invalid)
+
     def test_machine_response_keeps_complete_json_and_separates_warnings(self):
         child = [sys.executable, "-c", "import json,sys;print('tool warning',file=sys.stderr);print(json.dumps(['x'*16000]))"]
         self.assertEqual(json.loads(replay.command(child, complete_stdout=True)), ["x" * 16000])

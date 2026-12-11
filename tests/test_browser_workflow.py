@@ -64,7 +64,7 @@ class BrowserWorkflowTests(unittest.TestCase):
                 cli = {**png, "kind": "cli", "checks": [{"contains": "done"}]}
                 model.ask.side_effect = [{"goals": [png]}, {"goals": [cli]}]
                 memory = {}
-                with patch.object(autonomous, "run_goal", return_value={"status": "unsupported", "reason": "test"}):
+                with patch.object(autonomous, "run_goal", return_value={"status": "passed", "reason": "test"}):
                     autonomous.run(model, runtime, work, requirement, memory, Mock(), Mock())
                 self.assertEqual(memory["demo_goals"][0]["kind"], expected)
                 self.assertFalse(memory["capability_probe"]["chromium"]["available"])

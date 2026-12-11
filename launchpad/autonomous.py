@@ -287,7 +287,10 @@ services:[] or ["redis"] or up to three {alias,image:"official-name:tag",args:[s
 packages?:[wheel names for python:3.12-slim sidecars installed in /tmp/deps]}. If a service image is unavailable,
 consider a real service binary distributed in a wheel running in a Python sidecar. For example redislite bundles
 /tmp/deps/redislite/bin/redis-server. Fake/stub services cannot prove a real integration.
-script:string, npm_dir?:string,npm_dev?:boolean,go_dir?:string}. For Go set go_dir to the module's relative directory:
+script:string, build_script?:string, npm_dir?:string,npm_dev?:boolean,go_dir?:string}. If compilation or asset
+generation is necessary, put it in build_script. Its output files persist into script, its shell variables and cwd do
+not. Only script produces accepted output. Use the reported stage and diagnostics when repairing.
+For Go set go_dir to the module's relative directory:
 the environment downloads go.sum-verified modules via the Go proxy before execution. For Node set npm_dir to "." or a package subdirectory.
 Production dependencies are the default. Set npm_dev only when the project build requires it.
 The environment installs with npm ci/install, public registry only and install scripts disabled, in an ephemeral copy.
@@ -389,6 +392,7 @@ def recipe_or_condition(value, goal=None):
     if goal.get("capability"):
         require(value.get("runtime") == goal["capability"], "该场景需要运行环境 " + goal["capability"])
     if goal.get("entrypoint"):
+        require("build_script" not in value, "固定 CLI 入口的构建由 Worker 管理。")
         script, argv = demo_entry.invocation(goal, value)
         recipe = validate_recipe({**value, **{k: goal[k] for k in ("npm_dir", "npm_dev", "npm_build") if k in goal}, "script": script})
         if goal.get("python_packages") and recipe["runtime"] in ("python", "chromium"):
@@ -679,7 +683,28 @@ through the actual repository code. State the observed result. Judge only this s
         return graph.compile().invoke(saved, {"recursion_limit": 40})
 
 
+def demo_route(goal):
+    if goal.get("browser"):
+        return ("page", goal["page"], [(s["action"], s["selector"]) for s in goal["browser"]["steps"]])
+    if goal.get("requests"):
+        return ("http", [(r["method"], r["path"]) for r in goal["requests"]])
+    return ("source", goal.get("entrypoint") or goal.get("module_path") or goal["source"])
+
+
 def run(model, runtime, worker, requirement, memory, record, stop):
+    rows = _run_scenarios(model, runtime, worker, requirement, memory, record, stop)
+    goals = memory.get("demo_goals", [])
+    if (requirement.strip() or not goals or memory.get("prior_demo_plan") or len(rows) != len(goals)
+            or any(r.get("status") not in {"exhausted", "unsupported"} or r.get("unreviewed") for r in rows.values())):
+        return rows
+    # An empty request delegates the choice of showcase to research. Preserve the failed plan before replacing it.
+    memory["prior_demo_plan"] = {"goals": memory.pop("demo_goals"), "results": memory.pop("demo_results")}
+    record("core_planning")
+    with observe("graph.demo_alternative", trigger="routes_exhausted"):
+        return _run_scenarios(model, runtime, worker, requirement, memory, record, stop)
+
+
+def _run_scenarios(model, runtime, worker, requirement, memory, record, stop):
     source = worker / "source"
     evidence = inspect_source(source)
     evidence["available_images"] = runtime.inventory()
@@ -687,7 +712,7 @@ def run(model, runtime, worker, requirement, memory, record, stop):
     old_row = memory.get("demo_results", {}).get("1", {})
     previous = old_row.get("previous_rounds", [])
     if (not requirement.strip() and len(old_goals) == 1 and old_goals[0].get("browser") and previous
-            and not old_row.get("attempts") and not memory.get("superseded_browser_goal")):
+            and not old_row.get("attempts") and not memory.get("superseded_browser_goal") and not memory.get("prior_demo_plan")):
         memory["superseded_browser_goal"] = {"goal": old_goals[0], "result": old_row}
         del memory["demo_goals"], memory["demo_results"]
         record("core_planning")
@@ -729,6 +754,10 @@ def run(model, runtime, worker, requirement, memory, record, stop):
                             evidence["documents"].update(read_files(source, [page], [page]))
                             save_evidence()
                 goals = validate_goals(value, evidence)
+                prior = memory.get("prior_demo_plan", {}).get("goals", [])
+                for goal in goals:
+                    require(all(demo_route(goal) != demo_route(old) for old in prior),
+                            "该入口已经用尽返工次数。请选择有源码依据的其他入口、页面操作或 API 路由。")
                 for goal, raw in zip(goals, value["goals"]):
                     if goal.get("browser"):
                         try:
@@ -771,9 +800,16 @@ def run(model, runtime, worker, requirement, memory, record, stop):
                                 save_evidence()
                 return goals
             def discover():
-                return consult(model, "You are the repository research agent.", DISCOVER,
-                               {"requirement": requirement, "prior_browser_error": str(
-                                   memory.get("superseded_browser_goal", {}).get("result", {}).get("reason", ""))[-650:]},
+                context = {"requirement": requirement, "prior_browser_error": str(
+                           memory.get("superseded_browser_goal", {}).get("result", {}).get("reason", ""))[-650:]}
+                prompt = DISCOVER
+                if prior := memory.get("prior_demo_plan"):
+                    context["failed_routes"] = [{"route": demo_route(g), "title": g["title"],
+                        "reason": prior["results"][str(i)]["reason"][-650:]} for i, g in enumerate(prior["goals"], 1)]
+                    prompt += ("\nThe original routes exhausted their budget. Select one different source-backed user feature "
+                               "or documented example with a runnable entry and a meaningful observable result. "
+                               "Retain the original scope in the report. Do not lower assertions to health/help/import.")
+                return consult(model, "You are the repository research agent.", prompt, context,
                                source, evidence, validate, runtime.inspect_page, save_evidence, 4)
             try:
                 goals = discover()

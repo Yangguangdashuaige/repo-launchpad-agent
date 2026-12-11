@@ -1,4 +1,5 @@
 import io
+import json
 import os
 import shutil
 import subprocess
@@ -10,12 +11,55 @@ import zipfile
 from pathlib import Path
 from unittest.mock import Mock, patch
 
-from launchpad import autonomous, demo_entry, demo_tools, replay, snapshots
+from launchpad import autonomous, demo_entry, demo_tools, replay, showcase, snapshots
 from launchpad.demo_phases import PhaseFailure
 from launchpad.spec import LaunchError
 
 
 class TrialRecoveryTests(unittest.TestCase):
+    def test_machine_response_keeps_complete_json_and_separates_warnings(self):
+        child = [sys.executable, "-c", "import json,sys;print('tool warning',file=sys.stderr);print(json.dumps(['x'*16000]))"]
+        self.assertEqual(json.loads(replay.command(child, complete_stdout=True)), ["x" * 16000])
+        self.assertLessEqual(len(replay.command(child)), 12000)
+        with patch.object(replay, "MAX_RESPONSE_BYTES", 100), self.assertRaisesRegex(replay.RuntimeFailure, "上限 100"):
+            replay.command(child, complete_stdout=True)
+
+    def test_alternative_after_exhaustion_requires_a_distinct_route_and_keeps_evidence(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            worker = Path(tmp)
+            source = worker / "source"
+            source.mkdir()
+            for name in ("primary.py", "example.py"):
+                (source / name).write_text("# doubles a number")
+            goal = {"kind": "cli", "source": "primary.py", "quote": "doubles a number", "entrypoint": "primary.py",
+                    "title": "主入口", "expect": "输入数字后翻倍", "input": "21", "checks": [{"equals": "42"}]}
+            other = {**goal, "source": "example.py", "entrypoint": "example.py", "title": "独立示例"}
+            model, runtime = Mock(), Mock()
+            model.ask.side_effect = [{"goals": [goal]}, {"goals": [{**goal, "title": "新名字"}]}, {"goals": [other]}]
+            memory = {}
+            with patch.object(autonomous, "run_goal", side_effect=[{"status": "exhausted", "reason": "执行失败"},
+                                                                  {"status": "passed", "reason": "观测到 42"}]):
+                rows = autonomous.run(model, runtime, worker, "", memory, Mock(), Mock())
+            self.assertEqual(rows["1"]["status"], "passed")
+            self.assertIn("该入口", model.ask.call_args.args[-1]["correction"])
+            memory.update(core_status="passed", public_pin={})
+            data = showcase.from_demo({"url": "repo", "commit": "abc", "name": "example"}, memory)
+            self.assertEqual(data["demos"][0]["source"], "example.py")
+            self.assertIn("主入口", data["limits"][0])
+            self.assertIn("执行失败", data["limits"][0])
+
+    def test_alternative_preserves_requirements_pending_review_and_saved_plan(self):
+        for requirement, row, prior in [
+                ("必须编译应用", {"status": "exhausted"}, {}), ("", {"status": "blocked"}, {}),
+                ("", {"status": "exhausted", "unreviewed": {"rows": ["actual"]}}, {}),
+                ("", {"status": "unsupported"}, {"goals": ["previous"]})]:
+            with self.subTest(requirement=requirement, row=row, prior=prior):
+                memory = {"demo_goals": [{"title": "original"}], "demo_results": {"1": row}, "prior_demo_plan": prior}
+                with patch.object(autonomous, "_run_scenarios", return_value=memory["demo_results"]) as attempt:
+                    autonomous.run(Mock(), Mock(), Path("."), requirement, memory, Mock(), Mock())
+                attempt.assert_called_once()
+                self.assertEqual(memory["demo_goals"][0]["title"], "original")
+
     def test_browser_repairs_one_field_and_preserves_assertion(self):
         with tempfile.TemporaryDirectory() as tmp:
             worker = Path(tmp)

@@ -213,6 +213,8 @@ def from_demo(entry, memory):
             "kind": "verified_demo" if memory["core_status"] == "passed" else "demo_report",
             "description": memory["public_pin"].get("description", ""), "demos": cards,
             "limits": [r["instruction"] for r in memory.get("missing", [])] + [
+                f"先前场景未通过：{goal['title']}。{memory['prior_demo_plan']['results'][str(i)]['reason']}"
+                for i, goal in enumerate(memory.get("prior_demo_plan", {}).get("goals", []), 1)] + [
                 f"未通过的页面预演：{r['title']}（{r['page']}），预期 {r['expected']}。{r['reason']}"
                 for r in memory.get("browser_trial_failures", [])] + (
                 ["首个页面规划未完成：" + memory["browser_planning_error"]]

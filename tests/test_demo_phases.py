@@ -5,7 +5,7 @@ from unittest.mock import Mock, patch
 
 from launchpad import autonomous
 from launchpad.demo_phases import PhaseFailure, attempts_used
-from launchpad.demo_runtime import DemoRuntime
+from launchpad.demo_runtime import DemoRuntime, validate_recipe
 from launchpad.replay import RuntimeFailure
 from launchpad.script_preflight import check_python
 from launchpad.spec import Cancelled
@@ -15,7 +15,8 @@ class DemoPhaseTests(unittest.TestCase):
     def setUp(self):
         folder = tempfile.TemporaryDirectory()
         self.addCleanup(folder.cleanup)
-        self.work = Path(folder.name)
+        self.work = Path(folder.name) / "test-job"
+        self.work.mkdir()
         self.runtime = Mock(ids={}, revision="current")
         self.model = Mock()
         self.history = []
@@ -50,6 +51,18 @@ class DemoPhaseTests(unittest.TestCase):
             rt.run_and_capture("demo", self.goal)
         self.assertEqual(error.exception.phase, "capture")
         self.assertIn("CLI 标准输出为空。检测到非空 /tmp/result.txt", str(error.exception))
+
+    def test_staged_recipe_roundtrips_and_failure_keeps_exit_status(self):
+        recipe = validate_recipe({"runtime": "python", "build_script": "prepare", "script": "launch"})
+        self.assertEqual(validate_recipe(recipe), recipe)
+        self.assertLess(recipe["script"].index("prepare"), recipe["script"].index("echo run"))
+        rt = DemoRuntime(self.work, lambda: None, {})
+        for detail in ("stage=build\ncompiler error", RuntimeFailure("container gone")):
+            with patch.object(rt, "docker", side_effect=[RuntimeFailure("exited 7"), detail]), self.assertRaises(PhaseFailure) as error:
+                rt.run_and_capture("demo", self.goal)
+            self.assertIn("exited 7", str(error.exception))
+            if isinstance(detail, str):
+                self.assertIn(detail, str(error.exception))
 
     def test_preparation_repairs_leave_functional_budget_available(self):
         recipes = [{**self.recipe, "script": f"python main.py {i}"} for i in range(6)]

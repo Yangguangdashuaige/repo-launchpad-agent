@@ -41,6 +41,13 @@ def validate_recipe(data):
     script = data.get("script")
     runtime = next((k for k, v in IMAGES.items() if v == data["runtime"]), data["runtime"])
     require(isinstance(script, str) and 0 < len(script) <= 6000 and "\x00" not in script, "启动脚本缺失或过长。")
+    if "build_script" in data:
+        build = data["build_script"]
+        require(isinstance(build, str) and build.strip() and "\x00" not in build
+                and len(build) + len(script) <= 5500, "构建和运行脚本总长度最多 5500 字符。")
+        script = ("echo build > /tmp/launchpad-stage\n(\nset -e\n" + build +
+                  "\n) >&2\nlaunchpad_build_status=$?\n[ \"$launchpad_build_status\" -eq 0 ] || exit \"$launchpad_build_status\"\n"
+                  "echo run > /tmp/launchpad-stage\n" + script)
     packages = data.get("packages", [])
     require(isinstance(packages, list) and len(packages) <= 12 and all(
         isinstance(p, str) and PACKAGE.fullmatch(p) for p in packages)
@@ -146,7 +153,7 @@ class DemoRuntime:
         self.on_retry = None
         implementation = hashlib.sha256()
         for name in ("demo_runtime.py", "browser_runtime.py", "browser_image.py", "demo_entry.py", "demo_tools.py",
-                     "go_modules.py", "wheel_cache.py", "script_preflight.py", "demo_phases.py", "web_trial.py", "presentation.py"):
+                     "go_modules.py", "wheel_cache.py", "script_preflight.py", "demo_phases.py", "web_trial.py", "presentation.py", "replay.py"):
             implementation.update(Path(__file__).with_name(name).read_bytes())
         self.revision = implementation.hexdigest()[:16]
 
@@ -161,10 +168,17 @@ class DemoRuntime:
         return sorted(images)[:60]
 
     def inspect_page(self, source, path, browser=None):
-        return json.loads(self.docker("run", "--rm", "--network=none", *LIMITS, *BROWSER_MOUNTS,
+        raw = self.docker("run", "--rm", "--network=none", *LIMITS, *BROWSER_MOUNTS,
             "--mount", f"type=bind,source={source},target=/repo,readonly", "--env", "HOME=/tmp", "--entrypoint", "python",
             self.image("chromium"), "-I", "/check/web_trial.py", "check" if browser and "expected" in browser else "inspect",
-            path, *([json.dumps(browser)] if browser else []), timeout=35))
+            path, *([json.dumps(browser)] if browser else []), timeout=35, complete_stdout=True)
+        try:
+            info = json.loads(raw)
+            if not isinstance(info, dict):
+                raise ValueError("需要 JSON 对象")
+            return info
+        except ValueError as exc:
+            raise replay.RuntimeFailure(f"浏览器探测器返回无效响应（{len(raw)} 字符）：{exc}") from exc
 
     def probe_node_package(self, source, package, dev):
         fixture = self.worker / "demo-npm-probe"
@@ -498,18 +512,24 @@ class DemoRuntime:
                         url = "http://127.0.0.1:8000" + goal["requests"][0]["path"]
                         raw = self.docker("run", "--rm", "--network", "container:" + app, *LIMITS, *BROWSER_MOUNTS,
                                           "--env", "HOME=/tmp", "--entrypoint", "python", self.image("chromium"), "-I",
-                                          "/check/web_trial.py", "measure", url, json.dumps(goal["browser"]), timeout=40)
+                                          "/check/web_trial.py", "measure", url, json.dumps(goal["browser"]), timeout=40, complete_stdout=True)
                         return [json.loads(raw)]
                     raw = self.docker("run", "--name", self.sandbox.name + "-probe", "--network", "container:" + app,
                                       *LIMITS, *TOOL_MOUNT, self.image("python"), "python", "-I", TOOL_FILE, "probe",
-                                      str(goal["port"]), json.dumps(goal["requests"]), timeout=95)
+                                      str(goal["port"]), json.dumps(goal["requests"]), timeout=95, complete_stdout=True)
                     responses = [json.loads(line) for line in raw.splitlines()]
                     require(len(responses) == len(goal["requests"]), "HTTP 观测数量不符。")
                     return [{"output": r["body"], "status": r["status"], "mime": r["mime"], "excerpt": r["excerpt"]}
                             for r in responses]
                 self.docker("exec", app, *command, timeout=75)
             except replay.RuntimeFailure as exc:
-                detail = self.docker("exec", app, "sh", "-c", "tail -c 1500 /tmp/demo.err 2>/dev/null || true")
+                try:
+                    detail = self.docker("exec", app, "sh", "-c",
+                        'case "$(cat /tmp/launchpad-stage 2>/dev/null)" in build) echo "stage=build";; run) echo "stage=run";; esac; '
+                        'if test -s /tmp/demo.err; then tail -c 1200 /tmp/demo.err; '
+                        'elif test -s /tmp/demo.stdout; then echo "stdout:"; tail -c 1200 /tmp/demo.stdout; fi')
+                except replay.RuntimeFailure:
+                    detail = ""
                 raise replay.RuntimeFailure(str(exc)[-1100:] + "\n" + detail) from exc
         with phase("capture"):
             if goal["kind"] in {"png", "pptx"}:

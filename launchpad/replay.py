@@ -1,6 +1,6 @@
 """Portable verifier and isolated preview runner. Copied into every trial bundle."""
 import argparse
-from contextlib import contextmanager
+from contextlib import contextmanager, ExitStack
 import hashlib
 import http.client
 import json
@@ -79,7 +79,7 @@ class RuntimeFailure(Exception):
     pass
 
 
-def command(args, *, timeout=90, cancel=lambda: None, cwd=None):
+def command(args, *, timeout=90, cancel=lambda: None, cwd=None, complete_stdout=False):
     tool = Path(args[0]).stem.lower()
     if tool == "docker":
         action = args[1] + ("." + args[2] if args[1] in {"image", "network", "container"} and len(args) > 2 else "")
@@ -88,13 +88,13 @@ def command(args, *, timeout=90, cancel=lambda: None, cwd=None):
     else:
         tool, action = "other", "command"
     with observe("tool." + tool, operation=action, timeout_ms=round(timeout * 1000)) as call:
-        return _run_command(args, timeout, cancel, cwd, call)
+        return _run_command(args, timeout, cancel, cwd, call, complete_stdout)
 
 
 @contextmanager
-def managed_process(args, output, cwd):
+def managed_process(args, output, cwd, stderr=subprocess.STDOUT):
     if os.name != "nt":
-        with subprocess.Popen(args, stdout=output, stderr=subprocess.STDOUT, cwd=cwd, stdin=subprocess.DEVNULL) as proc:
+        with subprocess.Popen(args, stdout=output, stderr=stderr, cwd=cwd, stdin=subprocess.DEVNULL) as proc:
             try:
                 yield proc
             finally:
@@ -132,7 +132,7 @@ def managed_process(args, output, cwd):
         limits.basic.flags = 0x2000  # JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE, including unexpected worker exits.
         if not kernel.SetInformationJobObject(job, 9, ctypes.byref(limits), ctypes.sizeof(limits)):
             raise ctypes.WinError(ctypes.get_last_error())
-        with subprocess.Popen([sys.executable, "-I", "-c", bootstrap, *args], stdout=output, stderr=subprocess.STDOUT,
+        with subprocess.Popen([sys.executable, "-I", "-c", bootstrap, *args], stdout=output, stderr=stderr,
                               cwd=cwd, stdin=subprocess.PIPE, creationflags=subprocess.CREATE_NO_WINDOW) as proc:
             try:
                 if not kernel.AssignProcessToJobObject(job, int(proc._handle)):
@@ -151,10 +151,15 @@ def managed_process(args, output, cwd):
         kernel.CloseHandle(job)
 
 
-def _run_command(args, timeout, cancel, cwd, call):
+MAX_RESPONSE_BYTES = 512 * 1024
+
+
+def _run_command(args, timeout, cancel, cwd, call, complete_stdout):
     try:
-        with tempfile.TemporaryFile() as output:
-            with managed_process(args, output, cwd) as proc:
+        with ExitStack() as files:
+            output = files.enter_context(tempfile.TemporaryFile())
+            errors = files.enter_context(tempfile.TemporaryFile()) if complete_stdout else None
+            with managed_process(args, output, cwd, errors if complete_stdout else subprocess.STDOUT) as proc:
                 limit = time.monotonic() + timeout
                 while proc.poll() is None:
                     cancel()
@@ -164,8 +169,17 @@ def _run_command(args, timeout, cancel, cwd, call):
                     time.sleep(.12)
                 if os.name == "nt" and proc.returncode == 127 and not shutil.which(args[0]):
                     raise FileNotFoundError(args[0])
-                output.seek(max(0, output.tell() - 64_000))
-                tail = output.read().decode("utf-8", "replace").strip()
+                size = output.seek(0, os.SEEK_END)
+                if complete_stdout and not proc.returncode:
+                    if size > MAX_RESPONSE_BYTES:
+                        call.result("error", reason_code="response_too_large", bytes=size)
+                        raise RuntimeFailure(f"工具返回 {size} 字节，超过完整响应上限 {MAX_RESPONSE_BYTES}。")
+                    output.seek(0)
+                    call.add(exit_code=0, bytes=size)
+                    return output.read().decode("utf-8", "strict").strip()
+                diagnostic_stream = errors if errors is not None and errors.seek(0, os.SEEK_END) else output
+                diagnostic_stream.seek(max(0, diagnostic_stream.tell() - 64_000))
+                tail = diagnostic_stream.read().decode("utf-8", "replace").strip()
                 if proc.returncode:
                     missing = re.search(r"no such (?:container|network|image)|\bnot found\b", tail, re.I)
                     action = call.attrs.get("operation") if hasattr(call, "attrs") else None
@@ -193,8 +207,8 @@ class Sandbox:
         self.edge = f"{name}-edge"
         self.relay = f"{name}-relay"
 
-    def docker(self, *args, timeout=90):
-        return command(["docker", *args], timeout=timeout, cancel=self.cancel)
+    def docker(self, *args, timeout=90, complete_stdout=False):
+        return command(["docker", *args], timeout=timeout, cancel=self.cancel, complete_stdout=complete_stdout)
 
     def down(self):
         errors = []

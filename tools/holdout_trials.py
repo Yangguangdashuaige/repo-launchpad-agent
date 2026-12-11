@@ -1,5 +1,6 @@
 ﻿"""Run paired frozen public-repo tasks through the normal engine. Results stay under .launchpad."""
 import argparse
+from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 import json
 from pathlib import Path
@@ -80,9 +81,50 @@ def run_one(args):
     print(arm, case["repo"], key, job["stage"], flush=True)
 
 
+def summary(label):
+    sys.path.insert(0, str(ROOT))
+    from launchpad.telemetry import TraceDB
+    root = ROOT / ".launchpad"
+    if not (root / label).is_dir():
+        raise SystemExit("No saved trials for this label")
+    trace = TraceDB(root)
+    metrics = ("source", "planned", "executed", "observed", "delivered")
+    print("arm round completed " + " ".join(metrics))
+    for arm in ("base", "new"):
+        counts = {"first": Counter(), "final": Counter()}
+        for path in sorted((root / label).glob(f"{arm}-*.json")):
+            record = json.loads(path.read_text(encoding="utf-8"))
+            if "first" not in record:
+                continue
+            spans = trace.snapshot(job_id=record["id"])["spans"]
+            jobs = [s for s in spans if s["name"] == "job.run"]
+            parents = {s["id"]: s for s in spans}
+            executed = set()
+            for span in spans:
+                if span["name"] != "demo.execution":
+                    continue
+                parent = parents.get(span["parent"])
+                while parent:
+                    if parent["name"] == "graph.demo_execute":
+                        executed.add(span["run_id"])
+                        break
+                    parent = parents.get(parent["parent"])
+            for stage, tally in counts.items():
+                first = record["first"]
+                if stage == "final" and first["stage"] == "paused" and "recovery" not in record:
+                    continue
+                row = first if stage == "first" else record.get("recovery", first)
+                tally.update({k: int(row[k]) for k in metrics if k != "executed"})
+                tally["executed"] += bool(executed) if stage == "final" else bool(jobs and jobs[0]["run_id"] in executed)
+                tally["completed"] += 1
+        for stage, tally in counts.items():
+            print(arm, stage, tally["completed"], *(tally[k] for k in metrics))
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--baseline", type=Path, required=True, help="export of the baseline source revision")
+    parser.add_argument("--baseline", type=Path, help="export of the baseline source revision")
+    parser.add_argument("--summary", action="store_true", help="summarize saved trials without running new jobs")
     parser.add_argument("--label", default="holdout013")
     parser.add_argument("--workers", type=int, default=4)
     parser.add_argument("--arm", choices=("base","new"))
@@ -91,6 +133,11 @@ def main():
     args = parser.parse_args()
     if not args.label.isascii() or not args.label.isalnum() or len(args.label)>30:
         parser.error("Use an alphanumeric run label of up to 30 characters")
+    if args.summary:
+        summary(args.label)
+        return
+    if args.baseline is None:
+        parser.error("Pass --baseline with an exported baseline source directory")
     args.baseline = args.baseline.resolve()
     if not (args.baseline/"launchpad"/"engine.py").is_file():
         parser.error("Baseline export missing")

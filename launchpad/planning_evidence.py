@@ -1,7 +1,47 @@
 ﻿"""Find source-backed entry choices without importing or executing a checkout."""
 import json
+import re
 from pathlib import PurePosixPath
 import tomllib
+
+
+def html_entries(root, paths):
+    pages, templates = [], []
+    # Look for render instructions, not bare {{...}} which also occurs in client-side apps.
+    directive = re.compile(rb"{%-?\s*(?:extends|include|block|load|url|csrf_token)\b|{{\s*(?:url_for\(|\.\w+\s*}})|<\?php\s", re.I)
+    for name in paths:
+        path = root / name
+        if path.is_symlink() or not path.resolve().is_relative_to(root.resolve()):
+            continue
+        with path.open("rb") as stream:
+            head = stream.read(16384)
+        fragment = ("templates" in PurePosixPath(name).parts and
+                    re.fullmatch(rb"\s*<(footer|header)\b.*?</\1>\s*", head, re.I | re.S))
+        if directive.search(head) or fragment:
+            if len(templates) < 24:
+                templates.append(name)
+        else:
+            pages.append(name)
+            if len(pages) == 70:
+                break
+    return pages, templates
+
+
+def page_summaries(pages):
+    """Keep exact selectors in the model view and full measurements in the checkpoint."""
+    result = {}
+    for name in list(pages)[-4:]:
+        info = pages[name]
+        row = {k: info[k] for k in ("title", "body", "result_ids", "error") if k in info}
+        controls = info.get("controls", [])
+        offset = info.get("offset", 0)
+        row["controls"] = [{k: c[k] for k in ("selector", "tag", "type", "label", "reachable") if k in c}
+                           for c in controls[offset:offset + 20] if isinstance(c, dict)]
+        if len(controls) > 20:
+            row["total_controls"] = len(controls)
+            row["offset"] = offset
+        result[name] = row
+    return result
 
 
 def _manifest(root, path):

@@ -31,6 +31,16 @@ class VisibleText(HTMLParser):
             self.parts.append(text.strip())
 
 
+def bound_path(request, previous):
+    path = request["path"]
+    for key in request.get("path_fields", []):
+        value = previous.get(key)
+        if type(value) not in (int, str) or not re.fullmatch(r"[a-zA-Z0-9_-][a-zA-Z0-9._~-]{0,127}", str(value)):
+            raise ValueError("前一步 JSON 缺少可用于路径的标识字段：" + key)
+        path = path.replace("{" + key + "}", str(value))
+    return path
+
+
 def probe(port, requests):
     until = time.monotonic() + 60
     while True:
@@ -41,25 +51,50 @@ def probe(port, requests):
             if time.monotonic() > until:
                 raise
             time.sleep(.25)
+    previous = {}
     for request in requests:
-        client = http.client.HTTPConnection("127.0.0.1", port, timeout=8)
-        try:
-            body = request.get("body")
-            client.request(request["method"], request["path"], body.encode() if body is not None else None,
-                           {"Content-Type": "application/json"} if body is not None else {})
-            response = client.getresponse()
-            raw = response.read(131073)
-            mime = response.getheader("Content-Type", "").split(";")[0].lower()
-            text = raw[:131072].decode("utf-8", "replace")
-            shortened = mime == "text/html" and len(text) > 2800
-            if shortened:
-                parser = VisibleText()
-                parser.feed(text)
-                text = " ".join(parser.parts)
-            print(json.dumps({"status": response.status, "body": text[:2800], "mime": mime,
-                              "excerpt": shortened or len(raw) > 131072 or len(text) > 2800}, ensure_ascii=False))
-        finally:
-            client.close()
+        path = bound_path(request, previous)
+        deadline = time.monotonic() + 12
+        while True:
+            row = probe_once(port, request, path)
+            previous = {}
+            if not row["excerpt"]:
+                try:
+                    value = json.loads(row["body"])
+                    if isinstance(value, dict):
+                        previous = value
+                except ValueError:
+                    pass
+            wait = request.get("until") if request["method"] == "GET" else None
+            if not wait or row["status"] != request["status"]:
+                break
+            if all(type(previous.get(k)) is type(v) and previous[k] == v for k, v in wait.items()):
+                break
+            if time.monotonic() >= deadline:
+                raise ValueError("等待 GET 响应达到冻结条件超时：" + path)
+            time.sleep(.5)
+        print(json.dumps(row, ensure_ascii=False))
+
+
+def probe_once(port, request, path):
+    client = http.client.HTTPConnection("127.0.0.1", port, timeout=8)
+    try:
+        body = request.get("body")
+        client.request(request["method"], path, body.encode() if body is not None else None,
+                       {"Content-Type": "application/json"} if body is not None else {})
+        response = client.getresponse()
+        raw = response.read(131073)
+        mime = response.getheader("Content-Type", "").split(";")[0].lower()
+        text = raw[:131072].decode("utf-8", "replace")
+        shortened = mime == "text/html" and len(text) > 2800
+        if shortened:
+            parser = VisibleText()
+            parser.feed(text)
+            text = " ".join(parser.parts)
+        return {"status": response.status, "body": text[:2800], "mime": mime, "path": path,
+                "excerpt": shortened or len(raw) > 131072 or len(text) > 2800}
+    finally:
+        client.close()
 
 
 class WebPreview(http.server.BaseHTTPRequestHandler):

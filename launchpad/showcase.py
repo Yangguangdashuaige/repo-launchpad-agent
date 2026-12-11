@@ -232,6 +232,8 @@ def render_demos(data, source_url, runtime):
         chunks.append(f'<section><h2>{esc(card["title"])}</h2><p>{esc(card["expect"])}</p>')
         if runtime and not offered and card["status"] == "passed":
             path = next((r["path"] for r in card["requests"] if r["method"] == "GET" and local_asset_path(r["path"])), None)
+            if local_asset_path(card.get("live_path")):
+                path = card["live_path"]
             if path:
                 chunks.append(f'<p><a class="button" href="{esc(runtime.rstrip("/") + path)}" target="_blank" rel="noopener noreferrer">在本机体验</a></p>')
                 offered = True

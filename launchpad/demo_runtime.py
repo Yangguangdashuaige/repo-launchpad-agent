@@ -362,7 +362,8 @@ class DemoRuntime:
             self.docker("network", "connect", self.sandbox.network, name + "-web")
             published = self.docker("port", name + "-web", "8080/tcp")
             require(re.fullmatch(r"127\.0\.0\.1:[0-9]+", published), "无法获得本地预览端口。")
-            path = next(r["path"] for r in goal["requests"] if r["method"] == "GET")
+            index = next(i for i, r in enumerate(goal["requests"]) if r["method"] == "GET")
+            path = rows[index].get("path", goal["requests"][index]["path"])
             until = time.monotonic() + 8
             while True:
                 self.sandbox.cancel()
@@ -378,6 +379,7 @@ class DemoRuntime:
                     client.close()
                 require(time.monotonic() < until, "本机入口未能通过真实 HTTP 请求复验。")
                 time.sleep(.25)
+            self.live_path = path
             return "http://" + published + "/"
         except BaseException:
             self.cleanup()
@@ -516,11 +518,13 @@ class DemoRuntime:
                         return [json.loads(raw)]
                     raw = self.docker("run", "--name", self.sandbox.name + "-probe", "--network", "container:" + app,
                                       *LIMITS, *TOOL_MOUNT, self.image("python"), "python", "-I", TOOL_FILE, "probe",
-                                      str(goal["port"]), json.dumps(goal["requests"]), timeout=95, complete_stdout=True)
+                                      str(goal["port"]), json.dumps(goal["requests"]),
+                                      timeout=95 + 20 * sum("until" in r for r in goal["requests"]), complete_stdout=True)
                     responses = [json.loads(line) for line in raw.splitlines()]
                     require(len(responses) == len(goal["requests"]), "HTTP 观测数量不符。")
-                    return [{"output": r["body"], "status": r["status"], "mime": r["mime"], "excerpt": r["excerpt"]}
-                            for r in responses]
+                    return [{"output": r["body"], "status": r["status"], "mime": r["mime"], "excerpt": r["excerpt"],
+                             "path": r.get("path", request["path"])}
+                            for r, request in zip(responses, goal["requests"])]
                 self.docker("exec", app, *command, timeout=75)
             except replay.RuntimeFailure as exc:
                 try:

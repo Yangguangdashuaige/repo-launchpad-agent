@@ -139,7 +139,22 @@ def invocation(goal, recipe):
         # The sentinel preserves trailing newlines otherwise stripped by command substitution.
         script += 'value=$(cat "$src" && printf .)\nvalue=${value%.}\n'
     command = " ".join('"$value"' if channel == "argv" and a == "{value}" else shlex.quote(a) for a in argv)
-    return script + "exec " + command + (' < "$src"' if channel == "stdin" else ""), argv
+    capture = recipe.get("output_mode")
+    require(capture in (None, "inplace", "stdout"), "output_mode 可选 inplace 或 stdout。")
+    if capture:
+        require(goal["kind"] == "file" and "{output}" not in args, "文本捕获模式仅适用于未指定输出文件的 file 场景。")
+    if channel == "stdin":
+        command += ' < "$src"'
+    if capture == "inplace":
+        require(channel == "file" and "{input}" in args, "原地改写需要 file 输入及 {input} 参数。")
+        target = shlex.quote(staged)
+        # The original fixture stays read-only. Only publish a successful, changed regular file.
+        return (script + command + "\n" + f'test -f {target} && test ! -L {target} || exit 1\n'
+                + f'if cmp -s "$src" {target}; then echo "input file was unchanged" >&2; exit 1; else test "$?" = 1; fi\n'
+                + f'exec cp {target} /tmp/result.txt'), argv
+    if capture == "stdout":
+        command += " > /tmp/result.txt"
+    return script + "exec " + command, argv
 
 
 def bind_package(goal, source):

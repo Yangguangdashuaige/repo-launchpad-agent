@@ -512,6 +512,8 @@ class Engine:
                 try:
                     stop()
                     memory["preview"] = url
+                    if any(r.get("path_fields") for r in goal["requests"]):
+                        data["demos"][i - 1]["live_path"] = runtime.live_path
                     showcase.write(worker / "preview.html", data, url)
                     self.store.update(identity, "delivered", memory, expires=time.time() + ttl,
                                       preview_kind=data["kind"], passed=passed)

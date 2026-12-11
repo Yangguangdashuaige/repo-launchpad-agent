@@ -81,19 +81,28 @@ def main():
         else:
             def observe():
                 locator = locate(spec["selector"])
+                if spec["read"] == "visibility":
+                    if locator.count() != 1:
+                        raise ValueError("可见性目标必须是唯一存在的元素。")
+                    return "visible" if locator.is_visible() else "hidden"
                 return locator.input_value() if spec["read"] == "value" else locator.inner_text()
             try:
                 target = locate(spec["selector"])
-                initial = observe()[:2000] if target.count() == 1 and target.is_visible() else None
+                initial = observe()[:2000] if spec["read"] == "visibility" or target.count() == 1 and target.is_visible() else None
             except Exception:
+                if spec["read"] == "visibility":
+                    raise
                 initial = None
             act(spec["steps"])
             from playwright.sync_api import expect
             locator = locate(spec["selector"])
-            expect(locator).to_be_visible()
+            if spec["read"] == "visibility" and spec["expected"] == "hidden":
+                expect(locator).to_be_hidden()
+            else:
+                expect(locator).to_be_visible()
             if spec["read"] == "value":
                 expect(locator).to_have_value(spec["expected"])
-            else:
+            elif spec["read"] == "text":
                 expect(locator).to_contain_text(spec["expected"])
             result = {"output": observe()[:2000], "initial": initial, "status": response.status,
                       "actions": len(spec["steps"]), "mime": "text/html", "title": page.title()[:200]}

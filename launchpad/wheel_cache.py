@@ -4,13 +4,16 @@ import json
 import re
 import shutil
 import ssl
+import tempfile
 import time
 import urllib.error
 import urllib.request
 from http.client import IncompleteRead
+from pathlib import Path
 from urllib.parse import urlsplit
 
 from .agents import NoRedirect
+from .replay import command, RuntimeFailure
 from .telemetry import observe
 
 
@@ -88,16 +91,77 @@ def missing_requirement(diagnostic):
     return None
 
 
-def registry_metadata(opener, name, constraint):
+def read_public(opener, url, timeout, limit, consume, stop, *, allow_prefix=False):
+    """Retry one idempotent public request, including body reads, within its original limits."""
+    def fetch():
+        with opener.open(url, timeout=timeout) as response:
+            return consume(response)
+
+    def alternate():
+        curl = shutil.which("curl")
+        if not curl:
+            return fetch()
+        target = urlsplit(url)
+        if (target.scheme != "https" or target.netloc not in {"pypi.org", "files.pythonhosted.org"}
+                or target.query or target.fragment):
+            raise ValueError("Unexpected public registry URL")
+        with tempfile.TemporaryDirectory() as tmp:
+            output = Path(tmp) / "response"
+            args = [curl, "-q", "--globoff", "--fail", "--silent", "--proto", "=https", "--max-time", str(timeout),
+                    "--max-filesize", str(limit), "--output", str(output), "--write-out", "%{http_code}"]
+            if allow_prefix:
+                args.extend(["--range", f"0-{limit - 1}"])
+            with observe("demo.wheel_transport", mode="curl", operation=target.hostname):
+                try:
+                    status = command([*args, "--", url], timeout=timeout + 2, cancel=stop)
+                except RuntimeFailure as exc:
+                    raise OSError("Public registry transfer failed") from exc
+                if status not in {"200", "206"} or output.stat().st_size > limit:
+                    raise ValueError("Unexpected registry response")
+                with output.open("rb") as response:
+                    return consume(response)
+
+    try:
+        return fetch()
+    except urllib.error.HTTPError as exc:
+        if exc.code not in {408, 429, 500, 502, 503, 504}:
+            raise
+    except urllib.error.URLError as exc:
+        if not isinstance(exc.reason, OSError) or isinstance(exc.reason, ssl.SSLCertVerificationError):
+            raise
+    except (TimeoutError, ConnectionError, ssl.SSLEOFError, IncompleteRead):
+        pass
+    stop()
+    return alternate()
+
+
+def registry_metadata(opener, name, constraint, stop=lambda: None):
     """Large project indexes can exceed the byte budget even for a tiny compatible wheel."""
     base = f"https://pypi.org/pypi/{name}"
     pin = re.fullmatch(r"==([A-Za-z0-9.+!-]+)", str(constraint))
-    path = base + ("/" + pin[1] if pin else "") + "/json"
     limit = 4_000_000
-    with opener.open(path, timeout=8) as response:
+
+    def document(response):
         length = int(getattr(response, "headers", {}).get("Content-Length", 0))
-        if pin or 0 < length <= limit:
-            return json.loads(response.read(limit))
+        if length > limit:
+            raise ValueError("Release exceeds metadata budget")
+        data = response.read(limit + 1)
+        if length and len(data) < length:
+            raise IncompleteRead(data, length - len(data))
+        if len(data) > limit:
+            raise ValueError("Release exceeds metadata budget")
+        return json.loads(data)
+
+    def read_release(version):
+        return read_public(opener, f"{base}/{version}/json", 8, limit, document, stop)
+
+    if pin:
+        return read_release(pin[1])
+
+    def project(response):
+        length = int(getattr(response, "headers", {}).get("Content-Length", 0))
+        if 0 < length <= limit:
+            return document(response)
         # PyPI puts info before releases. Decode just that object and close the large response.
         head = bytearray()
         info = None
@@ -129,23 +193,10 @@ def registry_metadata(opener, name, constraint):
             if not length:
                 return json.loads(head + response.read(limit - len(head)))
             raise ValueError("Latest release outside requested range")
-    with opener.open(f"{base}/{version}/json", timeout=8) as response:
-        return json.loads(response.read(limit))
+        return version
 
-
-def registry_read(operation, stop):
-    try:
-        return operation()
-    except urllib.error.HTTPError as exc:
-        if exc.code not in {408, 429, 500, 502, 503, 504}:
-            raise
-    except urllib.error.URLError as exc:
-        if not isinstance(exc.reason, OSError) or isinstance(exc.reason, ssl.SSLCertVerificationError):
-            raise
-    except (TimeoutError, ConnectionError, ssl.SSLEOFError, IncompleteRead):
-        pass
-    stop()
-    return operation()
+    result = read_public(opener, base + "/json", 8, limit, project, stop, allow_prefix=True)
+    return read_release(result) if isinstance(result, str) else result
 
 
 def seed(cache, requirements, architecture, stop, *, max_file_mb=32, byte_budget=96 * 1024**2):
@@ -192,7 +243,7 @@ def seed(cache, requirements, architecture, stop, *, max_file_mb=32, byte_budget
                 pass
             continue
         try:
-            metadata = registry_read(lambda: registry_metadata(opener, name, constraint), stop)
+            metadata = registry_metadata(opener, name, constraint, stop)
             version = Version(metadata["info"]["version"])
             files = metadata["urls"]
             if version not in constraint:
@@ -231,11 +282,11 @@ def seed(cache, requirements, architecture, stop, *, max_file_mb=32, byte_budget
                         continue
             partial = dest.with_suffix(".part")
             try:
-                def download():
+                def download(res):
                     nonlocal remaining
                     digest = hashlib.sha256()
                     count = 0
-                    with opener.open(file["url"], timeout=15) as res, partial.open("wb") as stream:
+                    with partial.open("wb") as stream:
                         while chunk := res.read(128 * 1024):
                             stop()
                             count += len(chunk)
@@ -244,8 +295,10 @@ def seed(cache, requirements, architecture, stop, *, max_file_mb=32, byte_budget
                                 raise ValueError("Wheel exceeded declared size")
                             stream.write(chunk)
                             digest.update(chunk)
+                    if count < size:
+                        raise IncompleteRead(b"", size - count)
                     return count, digest.hexdigest()
-                count, actual = registry_read(download, stop)
+                count, actual = read_public(opener, file["url"], 15, size, download, stop)
                 if count == size and actual == expected:
                     partial.replace(dest)
                     saved[spec] = filename

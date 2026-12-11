@@ -2,8 +2,10 @@ import hashlib
 import io
 import json
 from pathlib import Path
+import ssl
 import tempfile
 import unittest
+import urllib.error
 from unittest.mock import Mock, patch
 
 from launchpad import autonomous, wheel_cache
@@ -110,6 +112,60 @@ class WheelResumeTests(unittest.TestCase):
         opener = Mock()
         opener.open.side_effect = [head, io.BytesIO(b'{"info":{"version":"3.2"},"urls":[]}')]
         self.assertEqual(wheel_cache.registry_metadata(opener, "example", SpecifierSet())["info"]["version"], "3.2")
+
+    def test_interrupted_release_retries_only_its_endpoint(self):
+        from pip._vendor.packaging.specifiers import SpecifierSet
+        index = io.BytesIO(b'{"info":{"version":"2.3"},"releases":{' + b" " * 96_000)
+        release = io.BytesIO(b'{"info":')
+        release.headers = {"Content-Length": "150"}
+        opener = Mock()
+        opener.open.side_effect = [index, release]
+        def transfer(args, timeout, cancel):
+            cancel()
+            self.assertEqual(args[-1], "https://pypi.org/pypi/example/2.3/json")
+            self.assertNotIn("--range", args)
+            Path(args[args.index("--output") + 1]).write_bytes(b'{"info":{"version":"2.3"},"urls":[]}')
+            return "200"
+        with patch.object(wheel_cache.shutil, "which", return_value="curl"), patch.object(
+                wheel_cache, "command", side_effect=transfer) as native:
+            doc = wheel_cache.registry_metadata(opener, "example", SpecifierSet())
+        self.assertEqual(doc["info"]["version"], "2.3")
+        self.assertEqual(opener.open.call_count, 2)
+        native.assert_called_once()
+
+    def test_certificate_errors_and_cancellation_do_not_trigger_another_transport(self):
+        opener = Mock()
+        url = "https://pypi.org/pypi/example/json"
+        with patch.object(wheel_cache, "command") as native:
+            opener.open.side_effect = urllib.error.URLError(ssl.SSLCertVerificationError())
+            with self.assertRaises(urllib.error.URLError):
+                wheel_cache.read_public(opener, url, 8, 4096, json.load, lambda: None)
+            opener.open.side_effect = ConnectionResetError()
+            with self.assertRaises(Cancelled):
+                wheel_cache.read_public(opener, url, 8, 4096, json.load, Mock(side_effect=Cancelled()))
+            native.assert_not_called()
+
+    def test_truncated_wheel_alternate_must_match_registry_hash(self):
+        filename = "example-1.0-py3-none-any.whl"
+        good = b"official"
+        entry = {"filename": filename, "url": "https://files.pythonhosted.org/p/" + filename,
+                 "size": len(good), "digests": {"sha256": hashlib.sha256(good).hexdigest()}}
+        meta = json.dumps({"info":{"version":"1.0"}, "urls":[entry]}).encode()
+        for payload in (b"tampered", good):
+            with self.subTest(payload=payload), tempfile.TemporaryDirectory() as tmp:
+                opener = Mock()
+                opener.open.side_effect = [io.BytesIO(meta), io.BytesIO(good[:2])]
+                def transfer(args, timeout, cancel):
+                    self.assertEqual(args[-1], entry["url"])
+                    self.assertEqual(args[args.index("--max-filesize") + 1], str(len(good)))
+                    Path(args[args.index("--output") + 1]).write_bytes(payload)
+                    return "200"
+                with patch.object(wheel_cache.urllib.request, "build_opener", return_value=opener), patch.object(
+                        wheel_cache.shutil, "which", return_value="curl"), patch.object(wheel_cache, "command", side_effect=transfer):
+                    saved = wheel_cache.seed(Path(tmp), ["example"], "amd64", lambda: None)
+                self.assertEqual(saved, {"example":filename} if payload == good else {})
+                self.assertEqual((Path(tmp) / filename).exists(), payload == good)
+                self.assertFalse(list(Path(tmp).glob("*.part")))
 
     def test_download_timeout_reuses_the_recipe_without_another_model_plan(self):
         with tempfile.TemporaryDirectory() as tmp:

@@ -99,6 +99,10 @@ def validate_goals(reply, evidence):
     require(isinstance(goals, list) and 1 <= len(goals) <= 3, "需要一至三个独立演示场景。")
     result = []
     for g in goals:
+        if isinstance(g, dict) and g.get("kind") == "browser":
+            require(g.get("page") and isinstance(g.get("browser"), dict) and not g.get("requests"),
+                    "浏览器场景须指定 page 和 browser，只能描述一个页面操作。")
+            g = {**g, "kind": "http"}
         require(isinstance(g, dict) and g.get("kind") in ("cli", "file", "png", "http", "pptx"), "未知产物类型。")
         item = {k: text_field(g.get(k), limit) for k, limit in (
             ("title", 180), ("source", 300), ("quote", 500), ("expect", 650))}
@@ -140,6 +144,10 @@ def validate_goals(reply, evidence):
                         + str(inspection.get("error", ""))[-300:] + f" 可选页面：{evidence.get('page_candidates', [])[:8]}")
                 browser = g.get("browser")
                 require(isinstance(browser, dict), "需要 browser 对象，包含 steps、selector、read。")
+                supplied = {key: g[key] for key in ("selector", "read") if key in g}
+                require(all(key not in browser or browser[key] == value for key, value in supplied.items()),
+                        "页面读取字段在 goal 和 browser 中不一致，请统一 selector 和 read。")
+                browser = {**supplied, **browser}
                 missing = [key for key in ("steps", "selector", "read") if key not in browser]
                 require(not missing, f"browser 缺少字段 {missing}。沿用原断言，只补齐这些字段。")
                 read = {"innerText": "text", "inputValue": "value"}.get(str(browser["read"]), browser["read"])
@@ -290,10 +298,12 @@ def ask(model, role, prompt, context, validate, *, repair=None, save_repair=None
                         and 0 <= patch["goal"] < len(goals), "browser_patch 须指定上一版场景的索引。")
                 target = goals[patch["goal"]]
                 fields = patch.get("browser")
-                require(isinstance(target, dict) and target.get("kind") == "http" and target.get("page")
+                require(isinstance(target, dict) and target.get("kind") in ("http", "browser") and target.get("page")
                         and isinstance(fields, dict) and fields and set(fields) <= {"steps", "selector", "read"},
                         "只可修正上一版浏览器场景的 steps、selector、read。")
                 old = target.get("browser")
+                for key in fields.keys() & {"selector", "read"}:
+                    target.pop(key, None)
                 target["browser"] = {**(old if isinstance(old, dict) else {}), **fields}
                 answer = original
             return validate(answer)

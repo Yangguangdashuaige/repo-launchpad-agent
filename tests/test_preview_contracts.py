@@ -77,6 +77,21 @@ class PreviewContractTests(unittest.TestCase):
         self.assertEqual(result["requests"], [{"method":"GET","status":200,"path":"/tool.html"}])
         self.assertEqual(result["browser"]["expected"], "42")
 
+    def test_browser_proposal_alias_preserves_action_measurement_and_assertion(self):
+        steps = [{"action":"fill", "selector":"#input", "value":"blue"}]
+        canonical = {"title":"颜色", "source":"index.html", "quote":"Color", "expect":"blue",
+                     "kind":"http", "page":"index.html", "checks":[{"contains":"blue"}],
+                     "browser":{"steps":steps, "selector":"#output", "read":"text"}}
+        alternate = {**canonical, "kind":"browser", "browser":{"steps":steps}, "selector":"#output", "read":"text"}
+        evidence = {"documents":{"index.html":"Color"}, "inspected_pages":{"index.html":{"controls":["input"]}}}
+        def validate(raw):
+            return autonomous.validate_goals({"goals":[raw]}, evidence)[0]
+        self.assertEqual(validate(alternate), validate(canonical))
+        for changes in ({"browser":{"steps":steps, "read":"visibility"}}, {"selector":""},
+                        {"requests":[{"path":"/other"}]}, {"checks":[{"equals":"blue"}]}):
+            with self.subTest(changes=changes), self.assertRaises(LaunchError):
+                validate({**alternate, **changes})
+
     def test_binary_package_carries_real_slide_text_and_bytes(self):
         buf = io.BytesIO()
         p, r, a, rel = [ns[1:-1] for ns in (presentation.P,presentation.R,presentation.A,presentation.REL)]

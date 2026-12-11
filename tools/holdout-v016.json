@@ -1,0 +1,40 @@
+{
+  "cases": [
+    {
+      "repo": "eyeseast/python-frontmatter",
+      "category": "python",
+      "commit": "d3bd94224dcbd304acd67ce6766de88b707343cd",
+      "size_kib": 219,
+      "description": "Parse and manage posts with YAML (or other) frontmatter",
+      "language": "Python",
+      "license": "MIT"
+    },
+    {
+      "repo": "sindresorhus/pretty-ms",
+      "category": "node",
+      "commit": "a0410bb189906b25000fc118ce06ba84c07971c6",
+      "size_kib": 144,
+      "description": "Convert milliseconds to a human readable string: `1337000000` → `15d 11h 23m 20s`",
+      "language": "JavaScript",
+      "license": "MIT"
+    },
+    {
+      "repo": "bgrins/TinyColor",
+      "category": "node",
+      "commit": "b49018c9f2dbca313d80d7a4dad25e26143cfe01",
+      "size_kib": 4971,
+      "description": "Fast, small color manipulation and conversion for JavaScript",
+      "language": "JavaScript",
+      "license": "MIT"
+    },
+    {
+      "repo": "gabrielecirulli/2048",
+      "category": "browser",
+      "commit": "478b6ec346e3787f589e4af751378d06ded4cbbc",
+      "size_kib": 625,
+      "description": "The source code for 2048 ",
+      "language": "JavaScript",
+      "license": "MIT"
+    }
+  ]
+}

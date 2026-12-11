@@ -95,6 +95,30 @@ class PlanningResumeTests(unittest.TestCase):
         self.assertEqual(outer["choices"][0]["message"]["content"], '{"ok":true}')
         self.assertEqual(outer["usage"], {"completion_tokens": 3})
 
+    def test_truncated_stream_uses_json_on_the_existing_node_retry(self):
+        model = Model({"LAUNCHPAD_MODEL_URL":"http://127.0.0.1:9/chat", "LAUNCHPAD_MODEL":"test"})
+        requests = []
+        def serve(request, timeout):
+            payload = json.loads(request.data)
+            requests.append(bool(payload.get("stream")))
+            if len(requests) == 1:
+                body = b'data: {"choices":[{"delta":{"content":"{}"}}]}\n\n'
+                media = "text/event-stream"
+            else:
+                body = b'{"choices":[{"message":{"content":"{\\"complete\\":true}"}}]}'
+                media = "application/json"
+            response = io.BytesIO(body)
+            response.headers = Message()
+            response.headers["Content-Type"] = media
+            response.getcode = lambda: 200
+            return response
+        with patch("launchpad.agents.urllib.request.build_opener") as opener:
+            opener.return_value.open.side_effect = serve
+            for _ in range(2):
+                self.assertEqual(autonomous.ask(model, "repository research agent", "inspect", {}, dict),
+                                 {"complete": True})
+        self.assertEqual(requests, [True, False, True])
+
     def test_provider_can_explicitly_decline_streaming_and_keep_json_mode(self):
         model = Model({"LAUNCHPAD_MODEL_URL":"http://127.0.0.1:9/chat", "LAUNCHPAD_MODEL":"test"})
         requests = []

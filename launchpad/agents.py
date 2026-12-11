@@ -80,6 +80,7 @@ class Model:
         self.key = values.get("LAUNCHPAD_MODEL_KEY", "")
         self.timeout = 45
         self.stream_supported = True
+        self.json_retry_for = None
         try:
             parts = urlsplit(self.url)
             valid = (not parts.username and not parts.password and not parts.fragment and
@@ -107,7 +108,9 @@ class Model:
         headers = {"Content-Type": "application/json"}
         if self.key:
             headers["Authorization"] = f"Bearer {self.key}"
-        stream = self.stream_supported and ("repository research agent" in role or "deployment agent" in role)
+        retry_json = self.json_retry_for == (role, objective)
+        self.json_retry_for = None
+        stream = self.stream_supported and not retry_json and ("repository research agent" in role or "deployment agent" in role)
         def open_response():
             data = json.dumps(payload, ensure_ascii=False).encode()
             call.add(mode="stream" if payload.get("stream") else "json", bytes=len(data), timeout_ms=int(self.timeout * 1000))
@@ -127,7 +130,12 @@ class Model:
                 response = open_response()
             with response:
                 call.add(http_status=response.getcode())
-                outer = read_completion(response, self.timeout)
+                try:
+                    outer = read_completion(response, self.timeout)
+                except IncompleteRead:
+                    if payload.get("stream") and response.headers.get_content_type() == "text/event-stream":
+                        self.json_retry_for = (role, objective)
+                    raise
             choice = outer["choices"][0]
             if not isinstance(choice, dict):
                 raise ValueError("Invalid model choice")

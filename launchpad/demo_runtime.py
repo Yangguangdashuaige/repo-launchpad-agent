@@ -251,10 +251,11 @@ class DemoRuntime:
             try:
                 return self._wheels(packages)
             except replay.RuntimeFailure as exc:
-                if (not self.on_retry or self.dependency_bytes() <= before or
+                if (self.dependency_bytes() <= before or
                         not any(t in str(exc).lower() for t in ("exceeded", "timed out", "connection reset", "temporary failure"))):
                     raise
-                self.on_retry("dependency_download", 1, str(exc))
+                if self.on_retry:
+                    self.on_retry("dependency_download", 1, str(exc))
                 try:
                     self.docker("rm", "-fv", self.sandbox.name + "-fetch")
                 except replay.RuntimeFailure as cleanup:
@@ -263,39 +264,57 @@ class DemoRuntime:
                 return self._wheels(packages)
 
     def _wheels(self, packages):
+        from .wheel_cache import complete, digest_of, missing_requirement, restore_seeds, seed, write_receipt
         image = self.image("python")
-        key = hashlib.sha256(json.dumps([image, sorted(packages)]).encode()).hexdigest()[:20]
+        key = hashlib.sha256(json.dumps(["resolved-v2", image, sorted(packages)]).encode()).hexdigest()[:20]
         cache = self.worker / ("wheels-" + key)
-        if not (cache / ".ready").is_file():
+        resolved = cache / "resolved"
+        if not complete(cache):
             cache.mkdir(exist_ok=True)
-            from .wheel_cache import seed
+            restore_seeds(cache)
             arch = self.docker("image", "inspect", "--format", "{{.Architecture}}", image)
             seeds = seed(cache, packages, arch, self.sandbox.cancel)
-            candidates = ["/wheel-output/" + seeds[p] if p in seeds else p for p in packages]
             name = self.sandbox.name + "-fetch"
-            # Only trusted pip sees the network. Its sole mount is an empty job-local wheel cache.
+            # The resolver sees the wheel cache, never the repository or model credentials.
             cache.chmod(0o777)
             self.docker("run", "-d", "--name", name, *LIMITS, "--mount",
-                        f"type=bind,source={cache},target=/wheel-output", image, "sleep", "180")
+                        f"type=bind,source={cache},target=/wheel-output", image, "sleep", "600")
             pip = ("exec", name, "python", "-I", "-m", "pip", "--isolated", "--disable-pip-version-check", "download",
                    "--find-links=/wheel-output", "--only-binary=:all:", "--no-cache-dir", "-d", "/tmp/wheels")
-            offline = False
-            if len(seeds) == len(packages):
-                try:
-                    self.docker(*pip, "--no-index", *candidates, timeout=30)
-                    offline = True
-                except replay.RuntimeFailure:
-                    pass  # The resolver may need a transitive dependency.
+            with observe("demo.wheel_resolution", baseline_count=len(seeds)) as span:
+                offline = False
+                fetched = set()
+                deadline = time.monotonic() + 120
+                while True:
+                    self.sandbox.cancel()
+                    try:
+                        self.docker(*pip, "--no-index", *packages, timeout=30)
+                    except replay.RuntimeFailure as exc:
+                        spec = missing_requirement(str(exc))
+                        if not spec or spec in fetched or (spec in packages and spec not in seeds):
+                            break
+                        if fetched and (len(fetched) >= 48 or time.monotonic() >= deadline):
+                            span.add(response_items=len(fetched), outcome="batch_saved")
+                            raise replay.RuntimeFailure("wheel prefetch exceeded its batch budget; verified wheels saved") from exc
+                        available = 100 * 1024**2 - sum(p.stat().st_size for p in cache.glob("*.whl"))
+                        if available <= 0 or not seed(cache, [spec], arch, self.sandbox.cancel, byte_budget=available):
+                            break
+                        fetched.add(spec)
+                    else:
+                        offline = True
+                        break
+                span.add(response_items=len(fetched), outcome="offline" if offline else "online_fallback")
             if not offline:
-                self.docker(*pip, "--index-url", "https://pypi.org/simple", *candidates, timeout=150)
+                self.docker(*pip, "--index-url", "https://pypi.org/simple", *packages, timeout=150)
             self.docker("exec", name, "python", "-I", "-c",
                         "from pathlib import Path; import shutil; files=list(Path('/tmp/wheels').iterdir()); "
                         "assert files and all(f.is_file() and not f.is_symlink() and f.suffix=='.whl' for f in files); "
                         "assert sum(f.stat().st_size for f in files)<=100*1024*1024; "
-                        "[shutil.copyfile(f, Path('/wheel-output')/f.name) for f in files]")
+                        "out=Path('/wheel-output/resolved'); assert not out.is_symlink(); out.mkdir(exist_ok=True); "
+                        "[f.unlink() for f in out.iterdir()]; [shutil.copyfile(f, out/f.name) for f in files]")
             self.docker("rm", "-fv", name)
-            (cache / ".ready").touch()
-        return ["--mount", f"type=bind,source={cache},target=/wheels,readonly"]
+            write_receipt(cache / ".ready", {p.name: digest_of(p) for p in resolved.iterdir()})
+        return ["--mount", f"type=bind,source={resolved},target=/wheels,readonly"]
 
     def execute(self, recipe, goal, source, fixture):
         self.cleanup()

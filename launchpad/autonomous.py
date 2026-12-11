@@ -578,6 +578,7 @@ def run_goal(goal, source, fixture, model, runtime, evidence, history, save, sto
     diagnoses = []
     checkpoint = {} if checkpoint is None else checkpoint
     start_attempts = len(history)
+    goal_key = hashlib.sha256(json.dumps(goal, sort_keys=True).encode()).hexdigest()
 
     def dependencies(recipe):
         return (recipe.get("runtime"), sorted(recipe.get("packages", [])), recipe.get("npm_dir"),
@@ -585,7 +586,13 @@ def run_goal(goal, source, fixture, model, runtime, evidence, history, save, sto
 
     def plan(_):
         stop()
-        with observe("graph.demo_recipe", parent=parent):
+        with observe("graph.demo_recipe", parent=parent) as span:
+            pending = checkpoint.get("pending_wheel_recipe", {})
+            if pending.get("goal") == goal_key:
+                recipe = pending["recipe"]
+                validate_recipe(recipe)
+                span.add(reused_checkpoint=True)
+                return {"recipe": recipe, "status": "run", "rows": [], "reason": ""}
             if goal.get("browser"):
                 if history and history[-1].get("phase") == "execution":
                     return {"status": "exhausted", "reason": "相同页面操作已失败：" + history[-1]["reason"][-800:]}
@@ -598,8 +605,9 @@ def run_goal(goal, source, fixture, model, runtime, evidence, history, save, sto
                 if example:
                     return {"recipe": validate_recipe(example), "status": "run", "rows": [], "reason": ""}
             recent = ((earlier[-1] if earlier else []) + history)[-3:]
-            if (recent and recent[-1].get("retry_with_cache") and len(history) < 3
-                    and recent[-1].get("runtime_version") == runtime.revision):
+            if (recent and recent[-1].get("retry_with_cache") and attempts_used(history, "environment") < 3
+                    and (recent[-1].get("runtime_version") == runtime.revision or recent[-1].get("phase") == "dependency_download")):
+                validate_recipe(recent[-1]["recipe"])
                 return {"recipe": recent[-1]["recipe"], "status": "run", "rows": [], "reason": ""}
             if recent and "offline mode" in recent[-1].get("reason", ""):
                 example = demo_entry.cargo_example(goal, source, minimal=True)
@@ -678,12 +686,17 @@ in {passed:false,reason:Chinese concrete next action}. Never ask for private cre
             span.add(input_mode=state["recipe"].get("input_mode"), kind=goal["kind"],
                      browser_actions=len(goal.get("browser", {}).get("steps", [])))
             (fixture / "run.sh").write_bytes(state["recipe"]["script"].replace("\r\n", "\n").encode())
+            recipe = state["recipe"]
+            if recipe.get("packages") or any(isinstance(s, dict) and s.get("packages") for s in recipe.get("services", [])):
+                checkpoint["pending_wheel_recipe"] = {"goal": goal_key, "recipe": recipe}
+                save()
             before = runtime.dependency_bytes()
             try:
                 rows = runtime.execute(state["recipe"], goal, source, fixture)
             except Cancelled:
                 raise
             except (replay.RuntimeFailure, LaunchError, OSError) as exc:
+                checkpoint.pop("pending_wheel_recipe", None)
                 stage = exc.phase if isinstance(exc, PhaseFailure) else "execution"
                 reason = str(exc)[-2400:]
                 span.result("error", phase=stage, reason_code="demo_" + stage)
@@ -696,18 +709,21 @@ in {passed:false,reason:Chinese concrete next action}. Never ask for private cre
                         attempt["cache_growth_bytes"] = delta
                         span.add(bytes=delta)
                         transient = any(word in reason.lower() for word in (
-                            "timed out", "exceeded", "timeout", "econnreset", "eai_again", "connection reset", "下载超时"))
+                            "timed out", "exceeded", "timeout", "econnreset", "eai_again", "connection reset",
+                            "temporary failure in name resolution", "remotedisconnected", "下载超时"))
                         attempt["dependency_stalled"] = transient and delta == 0
-                        attempt["retry_with_cache"] = transient and delta > 0
+                        attempt["retry_with_cache"] = transient and (delta > 0 or stage == "dependency_download")
                     history.append(attempt)
                     save()
-                    if attempt.get("dependency_stalled") and attempts_used(history, group) >= 3:
+                    if ((attempt.get("dependency_stalled") or stage == "dependency_download" and attempt.get("retry_with_cache"))
+                            and attempts_used(history, group) >= 3):
                         checkpoint["dependency_paused"] = True
                         save()
                         raise TransientUnavailable("依赖获取持续超时，待包仓库可访问后继续。" + reason[-400:])
                     status = "exhausted" if attempts_used(history, group) >= 3 else "replan"
                     return {"rows": [], "reason": reason, "phase": stage, "status": status}
                 return {"rows": [], "reason": reason, "phase": stage, "status": "review"}
+            checkpoint.pop("pending_wheel_recipe", None)
             checkpoint["unreviewed"] = {"recipe": state["recipe"], "rows": rows, "reason": "",
                                         "images": dict(runtime.ids)}
             save()

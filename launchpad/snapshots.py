@@ -10,7 +10,7 @@ import zipfile
 from . import replay
 from .agents import NoRedirect
 from .spec import Cancelled, LaunchError, repo_url, require
-from .telemetry import observe
+from .telemetry import current, observe
 
 
 MAX_DOWNLOAD = 160 * 1024 * 1024
@@ -21,15 +21,26 @@ class SnapshotLimit(LaunchError):
     """The transport or extraction exceeded the whole-checkout budget."""
 
 
+class SourceUnavailable(LaunchError):
+    """Both whole-repository transports failed."""
+
+
 def git_archive(entry, git_dir, archive, stop, *, fetch_timeout=150):
     replay.command(["git", "init", "--bare", str(git_dir)], cancel=stop)
     git = ["git", "-C", str(git_dir), "-c", "credential.helper=", "-c", "core.hooksPath=/dev/null",
            "-c", "protocol.file.allow=never", "-c", "http.followRedirects=false"]
     if entry.get("intake") == "public":
         git += ["-c", "core.autocrlf=false", "-c", "core.eol=lf"]
-    replay.command([*git, "fetch", "--depth=1", "--no-tags", entry["url"] + ".git", entry["commit"]],
-                   timeout=fetch_timeout, cancel=stop)
-    actual = replay.command([*git, "rev-parse", "FETCH_HEAD"], cancel=stop)
+    actual = None
+    if (git_dir / "FETCH_HEAD").is_file():
+        try:
+            actual = replay.command([*git, "rev-parse", "--verify", "FETCH_HEAD^{commit}"], cancel=stop)
+        except replay.RuntimeFailure:
+            pass
+    if actual != entry["commit"]:
+        replay.command([*git, "fetch", "--depth=1", "--no-tags", entry["url"] + ".git", entry["commit"]],
+                       timeout=fetch_timeout, cancel=stop)
+        actual = replay.command([*git, "rev-parse", "--verify", "FETCH_HEAD^{commit}"], cancel=stop)
     require(actual == entry["commit"], "Fetched commit does not match the pinned revision")
     files = []
     if "release" in entry:
@@ -46,7 +57,8 @@ def download(entry, archive, stop):
     url = f"https://codeload.github.com/{slug}/zip/{entry['commit']}"
     opener = urllib.request.build_opener(NoRedirect())
     stop()
-    deadline = time.monotonic() + 120
+    deadline = time.monotonic() + 600  # Allow slow transfers; socket reads still time out on stalls.
+    span = current()
     for attempt in range(2):
         stop()
         try:
@@ -60,6 +72,8 @@ def download(entry, archive, stop):
                 while chunk := response.read(256 * 1024):
                     stop()
                     size += len(chunk)
+                    if span:
+                        span.add(bytes=size, attempt=attempt + 1)
                     if size > MAX_DOWNLOAD:
                         raise SnapshotLimit("源码 ZIP 超过下载上限。")
                     require(time.monotonic() <= deadline, "源码 ZIP 下载超时。")
@@ -98,7 +112,7 @@ def extract(entry, archive, stage, kind, unpack, stop):
             entries = content.infolist()
             require(entries, "GitHub 源码 ZIP 为空。")
             prefix = entries[0].orig_filename.partition("/")[0] + "/"
-            require(prefix.lower() == expected + "/", "GitHub 源码 ZIP 的仓库或提交目录不匹配。")
+            require(prefix.lower() == expected.lower() + "/", "GitHub 源码 ZIP 的仓库或提交目录不匹配。")
     unpack(archive, stage, omit_links=True, prefix=prefix, stop=stop)
 
 
@@ -131,7 +145,7 @@ def acquire(entry, root, git_dir, archive, stage, stop, unpack, clear_stage):
             except (Cancelled, SnapshotLimit):
                 raise
             except (OSError, http.client.HTTPException, LaunchError) as exc:
-                raise LaunchError(f"获取固定提交失败。Git：{git_error}。GitHub 源码归档：{exc}") from None
+                raise SourceUnavailable(f"获取固定提交失败。Git：{git_error}。GitHub 源码归档：{exc}") from None
         kind = "github"
     checksum = digest(archive, stop)
     extract(entry, archive, stage, kind, unpack, stop)

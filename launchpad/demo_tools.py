@@ -1,11 +1,14 @@
 """Trusted, standard-library-only tools mounted in disposable helper containers."""
 import http.client
+import hashlib
 import http.server
 import json
 import re
 import socket
 import sys
+import threading
 import time
+from pathlib import Path
 from html.parser import HTMLParser
 
 
@@ -109,6 +112,7 @@ class WebPreview(http.server.BaseHTTPRequestHandler):
 
 class PackageRegistry(http.server.BaseHTTPRequestHandler):
     timeout = 20
+    cache_lock = threading.Lock()
 
     def do_GET(self):
         if not re.fullmatch(r"/[a-zA-Z0-9@%_./!~+-]{1,600}", self.path) or self.path.startswith("//"):
@@ -116,18 +120,48 @@ class PackageRegistry(http.server.BaseHTTPRequestHandler):
             return
         client = http.client.HTTPSConnection("registry.npmjs.org", timeout=18)
         try:
-            client.request("GET", self.path, headers={"Accept": self.headers.get("Accept", "application/json")})
-            response = client.getresponse()
-            if response.status != 200:
-                self.send_error(404)
-                return
-            data = response.read(12 * 1024 * 1024 + 1)
-            if len(data) > 12 * 1024 * 1024:
-                self.send_error(413)
-                return
+            cache = getattr(self.server, "cache_dir", Path("/npm-cache"))
+            key = hashlib.sha256(self.path.encode()).hexdigest()
+            tarball = self.path.endswith(".tgz") and cache.is_dir()
+            data = None
+            mime = "application/octet-stream"
+            started = time.monotonic()
+            if tarball:
+                for item in cache.glob(key + ".*.tgz"):
+                    if item.stat().st_size <= 12 * 1024 * 1024:
+                        content = item.read_bytes()
+                        if hashlib.sha256(content).hexdigest() == item.name.split(".")[1]:
+                            data = content
+                            break
+            reused = data is not None
+            if data is None:
+                client.request("GET", self.path, headers={"Accept": self.headers.get("Accept", "application/json")})
+                response = client.getresponse()
+                if response.status != 200:
+                    self.send_error(response.status)
+                    return
+                data = response.read(12 * 1024 * 1024 + 1)
+                if len(data) > 12 * 1024 * 1024:
+                    self.send_error(413)
+                    return
+                length = response.getheader("Content-Length")
+                if length is not None and (not length.isdecimal() or len(data) != int(length)):
+                    self.send_error(502)
+                    return
+                mime = response.getheader("Content-Type", mime)
+                if tarball:
+                    digest = hashlib.sha256(data).hexdigest()
+                    with self.cache_lock:
+                        if sum(p.stat().st_size for p in cache.glob("*.tgz")) + len(data) <= 96 * 1024 * 1024:
+                            tmp = cache / (key + ".part")
+                            tmp.write_bytes(data)
+                            tmp.replace(cache / (key + "." + digest + ".tgz"))
+            if tarball:
+                print(json.dumps({"artifact": self.path.rsplit("/", 1)[-1][:120], "bytes": len(data),
+                                  "elapsed_ms": round((time.monotonic()-started)*1000), "reused": reused}), flush=True)
             self.send_response(200)
             self.send_header("Content-Length", str(len(data)))
-            self.send_header("Content-Type", response.getheader("Content-Type", "application/octet-stream"))
+            self.send_header("Content-Type", mime)
             self.end_headers()
             self.wfile.write(data)
         except (OSError, http.client.HTTPException):

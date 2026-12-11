@@ -132,6 +132,13 @@ class AutonomousTests(unittest.TestCase):
                 self.assertFalse((Path(folder) / name).exists())
                 opener.open.side_effect = [io.BytesIO(json.dumps(package).encode()), io.BytesIO(wheel)]
                 self.assertEqual(wheel_cache.seed(Path(folder), ["example"], "amd64", lambda: None), {"example": name})
+                requests = opener.open.call_count
+                self.assertEqual(wheel_cache.seed(Path(folder), ["example"], "amd64", lambda: None), {"example": name})
+                self.assertEqual(opener.open.call_count, requests)
+                (Path(folder) / name).write_bytes(b"corrupt")
+                opener.open.side_effect = [io.BytesIO(json.dumps(package).encode()), io.BytesIO(wheel)]
+                self.assertEqual(wheel_cache.seed(Path(folder), ["example"], "amd64", lambda: None), {"example": name})
+                self.assertEqual((Path(folder) / name).read_bytes(), wheel)
 
     def test_fix_failed_attempt_then_retry_with_identical_goal(self):
         model, runtime = Mock(), Mock()

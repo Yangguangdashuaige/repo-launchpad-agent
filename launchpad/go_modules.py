@@ -71,7 +71,8 @@ def prepare(worker, module, stop):
                         stop()
                         with lock:
                             remaining -= len(chunk)
-                            require(remaining >= 0 and time.monotonic() < deadline, "Go 缓存超出传输预算。")
+                            require(remaining >= 0, "Go 模块缓存超过 120 MiB。")
+                            require(time.monotonic() < deadline, "Go 模块下载超时，已完成的文件保留在任务缓存中。")
                         out.write(chunk)
                 partial.replace(path)
                 return

@@ -37,15 +37,25 @@ def main():
         if not response or not response.ok:
             raise ValueError("页面加载失败")
         spec = json.loads(sys.argv[3]) if len(sys.argv) > 3 else {}
+        def locate(selector):
+            matches = page.locator(selector)
+            if matches.count() > 1:
+                visible = matches.filter(visible=True)
+                if visible.count() == 1:
+                    return visible
+            return matches
         def act(steps):
-            for step in steps:
-                node = page.locator(step["selector"])
-                if step["action"] == "click":
-                    node.click()
-                elif step["action"] == "press":
-                    node.press(step["value"])
-                else:
-                    node.fill(step["value"])
+            for i, step in enumerate(steps, 1):
+                try:
+                    node = locate(step["selector"])
+                    if step["action"] == "click":
+                        node.click()
+                    elif step["action"] == "press":
+                        node.press(step["value"])
+                    else:
+                        node.fill(step["value"])
+                except Exception as exc:
+                    raise ValueError(f"操作 {i} {step['action']} {step['selector']} 失败：{str(exc)[:500]}") from exc
         if mode == "inspect":
             act(spec.get("steps", []))
             page.locator("button,input,textarea,select,[role=button],a[href]").first.wait_for(state="attached")
@@ -54,22 +64,32 @@ def main():
                           """xs=>xs.filter(x=>x.getClientRects().length && /output|result|status|preview|total/i.test(x.id))
                           .slice(0,30).map(x=>[x.tagName,x.id])"""),
                       "controls": page.locator("button,input,textarea,select,[role=button],a[href]").evaluate_all(
-                          """xs=>xs.filter(x=>x.getClientRects().length).slice(0,38).map(x=>({
-                          tag:x.tagName,id:x.id,type:x.type,cls:typeof x.className==='string'?x.className.slice(0,80):'',
+                          """xs=>xs.filter(x=>x.getClientRects().length).map(x=>{
+                          const rect=x.getBoundingClientRect(), hit=document.elementFromPoint(rect.x+rect.width/2,rect.y+rect.height/2);
+                          let parts=[], elem=x;
+                          while(elem && elem.nodeType===1){
+                            if(elem.id && document.querySelectorAll('#'+CSS.escape(elem.id)).length===1){
+                              parts.unshift('#'+CSS.escape(elem.id));break;
+                            }
+                            const siblings=elem.parentElement ? Array.from(elem.parentElement.children).filter(e=>e.tagName===elem.tagName):[elem];
+                            parts.unshift(elem.tagName.toLowerCase()+':nth-of-type('+(siblings.indexOf(elem)+1)+')');
+                            elem=elem.parentElement;
+                          }
+                          return {reachable:x.contains(hit),tag:x.tagName,id:x.id,selector:parts.join(' > '),type:x.type,cls:typeof x.className==='string'?x.className.slice(0,80):'',
                           label:(x.getAttribute('aria-label') || x.title || x.placeholder || x.innerText || '')
-                          .trim().slice(0,85)}))""")}
+                          .trim().slice(0,85)}}).sort((a,b)=>Number(b.reachable)-Number(a.reachable)).slice(0,64)""")}
         else:
             def observe():
-                locator = page.locator(spec["selector"])
+                locator = locate(spec["selector"])
                 return locator.input_value() if spec["read"] == "value" else locator.inner_text()
             try:
-                target = page.locator(spec["selector"])
+                target = locate(spec["selector"])
                 initial = observe()[:2000] if target.count() == 1 and target.is_visible() else None
             except Exception:
                 initial = None
             act(spec["steps"])
             from playwright.sync_api import expect
-            locator = page.locator(spec["selector"])
+            locator = locate(spec["selector"])
             expect(locator).to_be_visible()
             if spec["read"] == "value":
                 expect(locator).to_have_value(spec["expected"])

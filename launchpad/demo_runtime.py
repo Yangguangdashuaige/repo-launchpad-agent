@@ -11,6 +11,7 @@ from pathlib import Path
 
 from . import browser_runtime, presentation, replay
 from .demo_phases import phase
+from .telemetry import observe
 from .spec import require
 
 
@@ -99,6 +100,8 @@ def validate_recipe(data):
                 re.fullmatch(r"[A-Za-z0-9_@-]+(?:/[A-Za-z0-9_@-]+){0,8}", path)),
                 '设置 npm_dir 时请设置 runtime="node"，仓库根目录用 npm_dir="."。')
         recipe["npm_dir"] = path
+        if data.get("npm_build") is True:
+            recipe["npm_build"] = True
         if data.get("npm_dev") is True:
             recipe["npm_dev"] = True
     if data.get("go_dir") is not None:
@@ -221,14 +224,21 @@ class DemoRuntime:
                 for p in volumes), "镜像声明了当前沙箱无法隔离的数据卷。")
         return [arg for path in volumes for arg in ("--tmpfs", path + ":rw,nosuid,nodev,size=48m,mode=1777")]
 
+    def dependency_bytes(self):
+        patterns = ("wheels-*/*.whl", "npm-cache/*.tgz", "go-proxy-*/**/@v/*")
+        return sum(p.stat().st_size for pattern in patterns for p in self.worker.glob(pattern)
+                   if p.suffix in (".whl", ".tgz", ".zip", ".mod", ".info"))
+
     def wheels(self, packages):
         if not packages:
             return []
         with phase("dependency_download", "Python wheel：" + ", ".join(packages)):
+            before = self.dependency_bytes()
             try:
                 return self._wheels(packages)
             except replay.RuntimeFailure as exc:
-                if not self.on_retry or not any(t in str(exc).lower() for t in ("exceeded", "timed out", "connection reset", "temporary failure")):
+                if (not self.on_retry or self.dependency_bytes() <= before or
+                        not any(t in str(exc).lower() for t in ("exceeded", "timed out", "connection reset", "temporary failure"))):
                     raise
                 self.on_retry("dependency_download", 1, str(exc))
                 try:
@@ -253,9 +263,17 @@ class DemoRuntime:
             cache.chmod(0o777)
             self.docker("run", "-d", "--name", name, *LIMITS, "--mount",
                         f"type=bind,source={cache},target=/wheel-output", image, "sleep", "180")
-            self.docker("exec", name, "python", "-I", "-m", "pip", "--isolated", "--disable-pip-version-check",
-                        "download", "--index-url", "https://pypi.org/simple", "--only-binary=:all:", "--no-cache-dir",
-                        "-d", "/tmp/wheels", *candidates, timeout=150)
+            pip = ("exec", name, "python", "-I", "-m", "pip", "--isolated", "--disable-pip-version-check", "download",
+                   "--find-links=/wheel-output", "--only-binary=:all:", "--no-cache-dir", "-d", "/tmp/wheels")
+            offline = False
+            if len(seeds) == len(packages):
+                try:
+                    self.docker(*pip, "--no-index", *candidates, timeout=30)
+                    offline = True
+                except replay.RuntimeFailure:
+                    pass  # The resolver may need a transitive dependency.
+            if not offline:
+                self.docker(*pip, "--index-url", "https://pypi.org/simple", *candidates, timeout=150)
             self.docker("exec", name, "python", "-I", "-c",
                         "from pathlib import Path; import shutil; files=list(Path('/tmp/wheels').iterdir()); "
                         "assert files and all(f.is_file() and not f.is_symlink() and f.suffix=='.whl' for f in files); "
@@ -278,12 +296,31 @@ class DemoRuntime:
         require(directory.resolve().is_relative_to(source.resolve()) and (directory / manifest).is_file(),
                 f"所选目录缺少 {manifest}。")
         gate = self.sandbox.name + "-npm"
+        cache = self.worker / "npm-cache"
+        cache.mkdir(exist_ok=True)
+        cache.chmod(0o777)
         self.docker("network", "create", "--label", "io.repo-launchpad=managed", self.sandbox.edge)
         self.docker("run", "-d", "--name", gate, "--network", self.sandbox.edge, *LIMITS,
-                    *TOOL_MOUNT, self.image("python"), "python", "-I", TOOL_FILE, "npm")
+                        *TOOL_MOUNT, "--mount", f"type=bind,source={cache},target=/npm-cache",
+                        self.image("python"), "python", "-I", TOOL_FILE, "npm")
         self.docker("network", "connect", "--alias", "package-registry", self.sandbox.network, gate)
         cwd = "/repo/" + relative
-        self.install_node(app, directory, cwd, dev)
+        try:
+            self.install_node(app, directory, cwd, dev)
+        finally:
+            try:
+                logs = self.docker("logs", "--tail", "120", gate)
+            except replay.RuntimeFailure:
+                logs = ""
+            for line in logs.splitlines():
+                if line.startswith('{"artifact":'):
+                    try:
+                        row = json.loads(line)
+                    except ValueError:
+                        continue
+                    with observe("demo.npm_artifact", artifact=row.get("artifact"), bytes=row.get("bytes"),
+                                 transfer_ms=row.get("elapsed_ms"), reused_checkpoint=row.get("reused")):
+                        pass
         self.docker("rm", "-fv", gate)
         self.docker("network", "rm", self.sandbox.edge)
 
@@ -341,7 +378,7 @@ class DemoRuntime:
                         and (source / entry).is_file(), "方案缺少固定提交中的必需入口。")
                 mode = recipe.get("input_mode", "file" if "/tmp/launchpad-input/" in recipe["script"] else "none")
                 invocation = {"entrypoint": entry, "argv": list(recipe["argv"]), "input_mode": mode}
-                if mode in ("stdin", "file", "argv"):
+                if mode in ("stdin", "file", "argv", "directory"):
                     sample = fixture / "user.txt"
                     raw = (sample if sample.is_file() else fixture / "sample.txt").read_bytes()
                     invocation.update(input_bytes=len(raw), input_sha256=hashlib.sha256(raw).hexdigest())
@@ -427,6 +464,10 @@ class DemoRuntime:
         if "npm_dir" in recipe:
             with phase("dependency_install", "npm " + recipe["npm_dir"]):
                 self.node_dependencies(app, source, recipe["npm_dir"], recipe.get("npm_dev", False))
+                if recipe.get("npm_build"):
+                    # node_dependencies disconnects and removes the registry before repository code runs.
+                    self.docker("exec", "--workdir", "/repo/" + recipe["npm_dir"], app, "npm",
+                                "--ignore-scripts", "run", "build", timeout=120)
         if go_directory:
             with phase("dependency_install", "Go 模块 " + go_directory):
                 self.docker("exec", "--workdir", "/repo/" + go_directory, app, "go", "mod", "download", timeout=60)

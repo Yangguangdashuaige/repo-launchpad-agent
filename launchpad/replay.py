@@ -1,11 +1,14 @@
 """Portable verifier and isolated preview runner. Copied into every trial bundle."""
 import argparse
+from contextlib import contextmanager
 import hashlib
 import http.client
 import json
 import os
 import re
+import shutil
 import subprocess
+import sys
 import tempfile
 import time
 import uuid
@@ -88,23 +91,79 @@ def command(args, *, timeout=90, cancel=lambda: None, cwd=None):
         return _run_command(args, timeout, cancel, cwd, call)
 
 
+@contextmanager
+def managed_process(args, output, cwd):
+    if os.name != "nt":
+        with subprocess.Popen(args, stdout=output, stderr=subprocess.STDOUT, cwd=cwd, stdin=subprocess.DEVNULL) as proc:
+            try:
+                yield proc
+            finally:
+                if proc.poll() is None:
+                    proc.kill()
+        return
+
+    # The bootstrap waits until it belongs to our Job Object before creating any children.
+    # This also works where taskkill /T cannot enumerate processes through WMI.
+    import ctypes
+    from ctypes import wintypes
+    kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel.CreateJobObjectW.argtypes = (wintypes.LPVOID, wintypes.LPCWSTR)
+    kernel.CreateJobObjectW.restype = wintypes.HANDLE
+    kernel.AssignProcessToJobObject.argtypes = (wintypes.HANDLE, wintypes.HANDLE)
+    kernel.TerminateJobObject.argtypes = (wintypes.HANDLE, wintypes.UINT)
+    kernel.CloseHandle.argtypes = (wintypes.HANDLE,)
+    kernel.SetInformationJobObject.argtypes = (wintypes.HANDLE, ctypes.c_int, wintypes.LPVOID, wintypes.DWORD)
+    class BasicLimits(ctypes.Structure):
+        _fields_ = [("process_time", ctypes.c_int64), ("job_time", ctypes.c_int64), ("flags", wintypes.DWORD),
+                    ("working_min", ctypes.c_size_t), ("working_max", ctypes.c_size_t), ("active", wintypes.DWORD),
+                    ("affinity", ctypes.c_size_t), ("priority", wintypes.DWORD), ("scheduling", wintypes.DWORD)]
+    class ExtendedLimits(ctypes.Structure):
+        _fields_ = [("basic", BasicLimits), ("io_counters", ctypes.c_uint64 * 6), ("memory", ctypes.c_size_t * 4)]
+    job = kernel.CreateJobObjectW(None, None)
+    if not job:
+        raise ctypes.WinError(ctypes.get_last_error())
+    bootstrap = ("import subprocess,sys\n"
+                 "if sys.stdin.buffer.read(1) != b'1': sys.exit(1)\n"
+                 "try: sys.exit(subprocess.call(sys.argv[1:],stdin=subprocess.DEVNULL,"
+                 "creationflags=subprocess.CREATE_NO_WINDOW))\n"
+                 "except FileNotFoundError: sys.exit(127)\n")
+    try:
+        limits = ExtendedLimits()
+        limits.basic.flags = 0x2000  # JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE, including unexpected worker exits.
+        if not kernel.SetInformationJobObject(job, 9, ctypes.byref(limits), ctypes.sizeof(limits)):
+            raise ctypes.WinError(ctypes.get_last_error())
+        with subprocess.Popen([sys.executable, "-I", "-c", bootstrap, *args], stdout=output, stderr=subprocess.STDOUT,
+                              cwd=cwd, stdin=subprocess.PIPE, creationflags=subprocess.CREATE_NO_WINDOW) as proc:
+            try:
+                if not kernel.AssignProcessToJobObject(job, int(proc._handle)):
+                    raise ctypes.WinError(ctypes.get_last_error())
+                proc.stdin.write(b"1")
+                proc.stdin.close()
+                yield proc
+            finally:
+                if not proc.stdin.closed:
+                    proc.stdin.close()
+                if not kernel.TerminateJobObject(job, 1) and proc.poll() is None:
+                    proc.kill()
+                if proc.poll() is None:
+                    proc.wait()
+    finally:
+        kernel.CloseHandle(job)
+
+
 def _run_command(args, timeout, cancel, cwd, call):
     try:
         with tempfile.TemporaryFile() as output:
-            with subprocess.Popen(args, stdout=output, stderr=subprocess.STDOUT, cwd=cwd, stdin=subprocess.DEVNULL,
-                                  creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0) as proc:
+            with managed_process(args, output, cwd) as proc:
                 limit = time.monotonic() + timeout
-                try:
-                    while proc.poll() is None:
-                        cancel()
-                        if time.monotonic() >= limit:
-                            call.result("error", reason_code="command_timeout")
-                            raise RuntimeFailure(f"{args[0]} {args[1]} exceeded {timeout}s")
-                        time.sleep(.12)
-                finally:
-                    if proc.poll() is None:
-                        proc.kill()
-                        proc.wait()
+                while proc.poll() is None:
+                    cancel()
+                    if time.monotonic() >= limit:
+                        call.result("error", reason_code="command_timeout")
+                        raise RuntimeFailure(f"{args[0]} {args[1]} exceeded {timeout}s")
+                    time.sleep(.12)
+                if os.name == "nt" and proc.returncode == 127 and not shutil.which(args[0]):
+                    raise FileNotFoundError(args[0])
                 output.seek(max(0, output.tell() - 64_000))
                 tail = output.read().decode("utf-8", "replace").strip()
                 if proc.returncode:

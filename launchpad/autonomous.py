@@ -120,16 +120,20 @@ def validate_goals(reply, evidence):
             if g.get("page") or g.get("browser"):
                 page = g.get("page")
                 inspection = evidence.get("inspected_pages", {}).get(page, {})
-                require(inspection.get("controls"), "请先用 inspect_page 读取实际页面控件，再制定交互验收。")
+                require(inspection.get("controls"), "所选页面缺少可操作控件证据。"
+                        + str(inspection.get("error", ""))[-300:] + f" 可选页面：{evidence.get('page_candidates', [])[:8]}")
                 browser = g.get("browser")
-                require(isinstance(browser, dict) and browser.get("read") in ("text", "value"),
-                        "页面验收需要 steps、selector、read。")
+                require(isinstance(browser, dict), "需要 browser 对象，包含 steps、selector、read。")
+                missing = [key for key in ("steps", "selector", "read") if key not in browser]
+                require(not missing, f"browser 缺少字段 {missing}。沿用原断言，只补齐这些字段。")
+                read = {"innerText": "text", "inputValue": "value"}.get(str(browser["read"]), browser["read"])
+                require(read in ("text", "value"), "browser.read 须为 text 或 value。")
                 check = item["checks"][0]
-                op = "equals" if browser["read"] == "value" else "contains"
+                op = "equals" if read == "value" else "contains"
                 require(len(item["checks"]) == 1 and op in check, "页面的 value 使用 equals，text 使用 contains。")
                 steps = browser_steps(browser.get("steps"))
                 item.update(page=page, browser={"steps": steps, "selector": text_field(browser.get("selector"), 300),
-                            "read": browser["read"], "expected": check[op]}, port=8000,
+                            "read": read, "expected": check[op]}, port=8000,
                             requests=[{"path": "/" + quote(page), "method": "GET", "status": 200}])
                 require(replay.local_asset_path(item["requests"][0]["path"]), "页面入口路径过长。")
                 result.append(item)
@@ -198,7 +202,8 @@ def ask(model, role, prompt, context, validate):
     previous = {}
     for attempt in range(3):
         try:
-            answer = model.ask(role, prompt, {**context, **previous, "correction": feedback})
+            inputs = context() if callable(context) else context
+            answer = model.ask(role, prompt, {**inputs, **previous, "correction": feedback})
         except (ModelPayloadError, TransientModelError) as exc:
             feedback = str(exc)
             if isinstance(exc, TransientModelError):
@@ -214,12 +219,27 @@ def ask(model, role, prompt, context, validate):
         except LaunchError as exc:
             raise ProviderUnavailable(str(exc)) from exc
         try:
+            if isinstance(answer, dict) and set(answer) == {"browser_patch"}:
+                patch = answer["browser_patch"]
+                original = previous.get("previous_proposal", {})
+                goals = original.get("goals") if isinstance(original, dict) else None
+                require(isinstance(goals, list) and isinstance(patch, dict) and type(patch.get("goal")) is int
+                        and 0 <= patch["goal"] < len(goals), "browser_patch 须指定上一版场景的索引。")
+                target = goals[patch["goal"]]
+                fields = patch.get("browser")
+                require(isinstance(target, dict) and target.get("kind") == "http" and target.get("page")
+                        and isinstance(fields, dict) and fields and set(fields) <= {"steps", "selector", "read"},
+                        "只可修正上一版浏览器场景的 steps、selector、read。")
+                old = target.get("browser")
+                target["browser"] = {**(old if isinstance(old, dict) else {}), **fields}
+                answer = original
             return validate(answer)
         except (Cancelled, ProviderUnavailable):
             raise
         except (LaunchError, TypeError, ValueError, KeyError) as exc:
             feedback = str(exc)
-            previous = {"previous_proposal": answer} if len(json.dumps(answer)) <= 8000 else {}
+            if not isinstance(answer, dict) or "browser_patch" not in answer:
+                previous = {"previous_proposal": answer} if len(json.dumps(answer)) <= 8000 else {}
     raise LaunchError("Agent 输出未通过校验：" + feedback)
 
 
@@ -232,6 +252,8 @@ For slide export use kind pptx, /tmp/result.pptx, checking actual slide text. fi
 For an image-producing library prefer kind png, actual file /tmp/result.png, with "checks":[{"dimensions":[width,height]}].
 Keep image under 72 KiB. Include the subject and operation in expect so the reviewer can inspect the real recipe.
 Each check is {equals:string}, {contains:string}, or {json_equals:any}. CLI/file need exactly one check.
+For textual exports verify a distinctive input-derived result. Only assert exact surrounding whitespace or delimiters
+when the user's goal or the observed writer code calls for them.
 For HTTP choose the project's actual port and requests [{method,path,status,body?:string}] and one corresponding
 functional assertion per response. For counters observe at least two successive values. Assert business output, not
 health/help/import success. Do not invent routes. The plan freezes the assertion before the implementation is written.
@@ -242,9 +264,16 @@ prefer interacting with that app. Request {inspect_page:"exact path from page_ca
 Optionally include steps:[{action:"click",selector:"..."}] in an inspect_page request to explore a panel before selecting its output.
 For an inspected app use kind http, page, browser:{steps:[{action:"fill"|"click"|"press",selector,value?}],
 selector,read:"value"|"text"}, checks:[{equals:"changed field value"}] or [{contains:"changed text"}].
+On browser validation errors you can return {browser_patch:{goal:0,browser:{steps?,selector?,read?}}}
+to repair only those fields of the preceding proposal. Preserve the user request and the expected business result.
 Use unique actual Playwright selectors and measure the result in a different element from the input you filled.
 For a complex UI an actual navigation, add-slide operation, or opening a functional panel and checking its
 previously hidden contents is preferable to guessing generic input selectors. Use button[title^="..."] for titled controls.
+Declare entry_kind "cli" only for an executable Python, Shell or Node script. A library uses entry_kind "library"
+and a compiled example uses "compiled". For both use module_path (real source file), omit entrypoint, and let the
+deployment agent call the public API or build the example offline in the language's official image.
+For a CLI that processes a sample directory, use input_mode "directory" and input as one real file's content.
+To scan an existing repository directory use a literal argument with input_mode "none".
 For a direct repository CLI, read the executable and return entrypoint (exact file path). For Python Playwright
 Chromium return capability:"chromium". For SDK usage cite the real module. Consider capability probe results before
 choosing an optional scenario. Explicit requirements must survive an unavailable capability.
@@ -282,7 +311,7 @@ def consult(model, role, prompt, context, source, evidence, validate, inspect_pa
     def observations():
         docs = evidence["documents"]
         goal = context.get("goal", {})
-        names = [goal.get("source"), goal.get("entrypoint"), *list(docs)[:2], *reversed(docs)]
+        names = [goal.get("source"), goal.get("entrypoint"), goal.get("module_path"), *list(docs)[:2], *reversed(docs)]
         selected = {}
         remaining = 32000
         for name in names:
@@ -294,7 +323,8 @@ def consult(model, role, prompt, context, source, evidence, validate, inspect_pa
         nonlocal known_files
         if isinstance(value, dict) and "inspect_page" in value and inspect_page:
             name = value["inspect_page"]
-            require(isinstance(name, str) and name in evidence["page_candidates"], "请选择候选列表中的真实页面。")
+            require(isinstance(name, str) and name in evidence["page_candidates"],
+                    f"请选择真实页面，可选路径包括 {evidence['page_candidates'][:12]}。")
             try:
                 probe = {"steps": browser_steps(value["steps"])} if "steps" in value else None
                 info = inspect_page(source, name, probe)
@@ -326,7 +356,7 @@ def consult(model, role, prompt, context, source, evidence, validate, inspect_pa
             return {"read": read_files(source, value["read"], known_files)}
         return {"answer": validate(value)}
     for _ in range(inspection_budget):
-        reply = ask(model, role, prompt, observations(), interpret)
+        reply = ask(model, role, prompt, observations, interpret)
         if "answer" in reply:
             return reply["answer"]
         if "listing" in reply:
@@ -342,9 +372,8 @@ def consult(model, role, prompt, context, source, evidence, validate, inspect_pa
                 evidence["documents"][name] = content
         if save_evidence:
             save_evidence()
-    final = observations()
-    final.pop("listings", None)
-    final.pop("paths", None)
+    def final():
+        return {k: v for k, v in observations().items() if k not in {"listings", "paths"}}
     return ask(model, role, prompt + " Inspection complete. Return your final answer now using the observed documents/pages. "
                "Use the smallest functional sample and concise checks.", final, validate)
 
@@ -360,7 +389,7 @@ def recipe_or_condition(value, goal=None):
         require(value.get("runtime") == goal["capability"], "该场景需要运行环境 " + goal["capability"])
     if goal.get("entrypoint"):
         script, argv = demo_entry.invocation(goal, value)
-        recipe = validate_recipe({**value, **{k: goal[k] for k in ("npm_dir", "npm_dev") if k in goal}, "script": script})
+        recipe = validate_recipe({**value, **{k: goal[k] for k in ("npm_dir", "npm_dev", "npm_build") if k in goal}, "script": script})
         if goal.get("python_packages") and recipe["runtime"] in ("python", "chromium"):
             names = {re.split("[=~<>]", p)[0].lower().replace("_", "-") for p in recipe["packages"]}
             declared = [p for p in goal["python_packages"] if re.split("[=~<>]", p)[0].lower().replace("_", "-") not in names]
@@ -452,6 +481,11 @@ def run_goal(goal, source, fixture, model, runtime, evidence, history, save, sto
     graph = StateGraph(Step)
     diagnoses = []
     checkpoint = {} if checkpoint is None else checkpoint
+    start_attempts = len(history)
+
+    def dependencies(recipe):
+        return (recipe.get("runtime"), sorted(recipe.get("packages", [])), recipe.get("npm_dir"),
+                recipe.get("npm_dev", False), recipe.get("npm_build", False), recipe.get("go_dir"), recipe.get("services", []))
 
     def plan(_):
         stop()
@@ -463,7 +497,18 @@ def run_goal(goal, source, fixture, model, runtime, evidence, history, save, sto
                     "exec python -I /opt/launchpad-tool.py static"}), "static_page": goal["page"]},
                     "status": "run", "rows": [], "reason": ""}
             earlier = checkpoint.get("previous_rounds", [])
+            if not history and not earlier:
+                example = demo_entry.cargo_example(goal, source)
+                if example:
+                    return {"recipe": validate_recipe(example), "status": "run", "rows": [], "reason": ""}
             recent = ((earlier[-1] if earlier else []) + history)[-3:]
+            if (recent and recent[-1].get("retry_with_cache") and len(history) < 3
+                    and recent[-1].get("runtime_version") == runtime.revision):
+                return {"recipe": recent[-1]["recipe"], "status": "run", "rows": [], "reason": ""}
+            if recent and "offline mode" in recent[-1].get("reason", ""):
+                example = demo_entry.cargo_example(goal, source, minimal=True)
+                if example and not any(a["recipe"].get("script") == example["script"] for a in recent):
+                    return {"recipe": validate_recipe(example), "status": "run", "rows": [], "reason": ""}
             proposal = demo_entry.dependency_repair(goal, recent[-1]) if recent else None
             if proposal:
                 repaired = recipe_or_condition(proposal, goal)
@@ -476,7 +521,9 @@ def run_goal(goal, source, fixture, model, runtime, evidence, history, save, sto
             if goal.get("entrypoint"):
                 prompt = """Prepare the invocation of the frozen repository CLI in goal.entrypoint. Read its argument
 parser if needed. Return {runtime,entry_args:[literal argv strings],input_mode,input_name,packages:[],npm_dir?,npm_dev?}.
-For stdin use no input argument. For argv use {value}. For a Node monorepo declare the directory of the required
+For stdin use no input argument. For argv use {value}. For a sample directory use input_mode "directory" with
+entry_args containing {directory}; it contains the frozen sample as sample.txt or input_name. For a literal path
+use "none". For a Node monorepo declare the directory of the required
 package.json and npm_dev:true when it needs build tooling. For pptx use {output}, the worker verifies Open XML.
 entry_args contains ONLY options/positional arguments after the interpreter and module/script. Check pyproject.toml
 for real Python runtime/optional dependencies of the operation, and preserve required packages on repair.
@@ -517,6 +564,13 @@ in {passed:false,reason:Chinese concrete next action}. Never ask for private cre
             if any(r.get("recipe") == recipe and r.get("runtime_version") == runtime.revision
                    and budget(r.get("phase")) != "environment" for r in history):
                 return {"status": "exhausted", "reason": "执行方案与已失败的尝试相同，未获得新证据。"}
+            if len(history) > start_attempts:
+                last = history[-1]
+                if last.get("dependency_stalled") and dependencies(last["recipe"]) == dependencies(recipe):
+                    checkpoint["dependency_paused"] = True
+                    save()
+                    raise TransientUnavailable("依赖获取方式与上次相同，下载超时且没有新增缓存。"
+                                               "待包仓库可访问后继续。" + last["reason"][-400:])
             return {"recipe": recipe, "status": "run", "rows": [], "reason": "", "phase": ""}
 
     def execute(state):
@@ -525,6 +579,7 @@ in {passed:false,reason:Chinese concrete next action}. Never ask for private cre
             span.add(input_mode=state["recipe"].get("input_mode"), kind=goal["kind"],
                      browser_actions=len(goal.get("browser", {}).get("steps", [])))
             (fixture / "run.sh").write_bytes(state["recipe"]["script"].replace("\r\n", "\n").encode())
+            before = runtime.dependency_bytes()
             try:
                 rows = runtime.execute(state["recipe"], goal, source, fixture)
             except Cancelled:
@@ -535,9 +590,22 @@ in {passed:false,reason:Chinese concrete next action}. Never ask for private cre
                 span.result("error", phase=stage, reason_code="demo_" + stage)
                 group = budget(stage)
                 if group != "execution":
-                    history.append({"recipe": state["recipe"], "observed": [], "reason": reason, "phase": stage,
-                                    "passed": False, "images": dict(runtime.ids), "runtime_version": runtime.revision})
+                    attempt = {"recipe": state["recipe"], "observed": [], "reason": reason, "phase": stage,
+                               "passed": False, "images": dict(runtime.ids), "runtime_version": runtime.revision}
+                    if stage in ("dependency_download", "dependency_install") and isinstance(before, int):
+                        delta = max(0, runtime.dependency_bytes() - before)
+                        attempt["cache_growth_bytes"] = delta
+                        span.add(bytes=delta)
+                        transient = any(word in reason.lower() for word in (
+                            "timed out", "exceeded", "timeout", "econnreset", "eai_again", "connection reset", "下载超时"))
+                        attempt["dependency_stalled"] = transient and delta == 0
+                        attempt["retry_with_cache"] = transient and delta > 0
+                    history.append(attempt)
                     save()
+                    if attempt.get("dependency_stalled") and attempts_used(history, group) >= 3:
+                        checkpoint["dependency_paused"] = True
+                        save()
+                        raise TransientUnavailable("依赖获取持续超时，待包仓库可访问后继续。" + reason[-400:])
                     status = "exhausted" if attempts_used(history, group) >= 3 else "replan"
                     return {"rows": [], "reason": reason, "phase": stage, "status": status}
                 return {"rows": [], "reason": reason, "phase": stage, "status": "review"}
@@ -630,23 +698,50 @@ def run(model, runtime, worker, requirement, memory, record, stop):
             for filename in saved.get("files", []):
                 evidence["documents"].update(read_files(source, [filename], {filename}))
             evidence["listings"].update(saved.get("listings", {}))
-            evidence["inspected_pages"] = saved.get("inspected_pages", {})
+            evidence["inspected_pages"] = {name: info for name, info in saved.get("inspected_pages", {}).items()
+                                           if info.get("controls") and saved.get("probe_revision") == runtime.revision}
             evidence["missing_paths"] = saved.get("missing_paths", {})
             def save_evidence():
                 nonlocal reads
                 reads += 1
                 memory["research_evidence"] = {"files": list(evidence["documents"]), "listings": evidence["listings"],
                                                "inspected_pages": evidence["inspected_pages"], "read_steps": reads,
-                                               "missing_paths": evidence["missing_paths"]}
+                                               "missing_paths": evidence["missing_paths"], "probe_revision": runtime.revision}
                 record("core_planning")
             def validate(value):
+                proposed = value.get("goals") if isinstance(value, dict) else None
+                for raw in proposed if isinstance(proposed, list) and len(proposed) <= 3 else ():
+                    if not isinstance(raw, dict):
+                        continue
+                    for key in ("source", "entrypoint", "module_path"):
+                        path = raw.get(key)
+                        if isinstance(path, str) and path in evidence["paths"] and path not in evidence["documents"]:
+                            evidence["documents"].update(read_files(source, [path], evidence["paths"]))
+                    page = raw.get("page")
+                    if isinstance(page, str) and page in evidence["page_candidates"] and page not in evidence["inspected_pages"]:
+                        with observe("demo.inspect_controls"):
+                            try:
+                                info = runtime.inspect_page(source, page)
+                            except (replay.RuntimeFailure, OSError) as exc:
+                                info = {"error": str(exc)[-500:]}
+                            evidence["inspected_pages"][page] = info
+                            evidence["documents"].update(read_files(source, [page], [page]))
+                            save_evidence()
                 goals = validate_goals(value, evidence)
                 for goal, raw in zip(goals, value["goals"]):
                     if goal.get("browser"):
                         try:
                             runtime.inspect_page(source, goal["page"], goal["browser"])
                         except replay.RuntimeFailure as exc:
-                            raise LaunchError("冻结前的页面操作未通过，修正选择器和预期值：" + str(exc)[-950:]) from exc
+                            failure = {"title": goal["title"], "page": goal["page"], "expected": goal["browser"]["expected"],
+                                       "reason": str(exc)[-650:]}
+                            failures = memory.setdefault("browser_trial_failures", [])
+                            if failure not in failures and len(failures) < 12:
+                                failures.append(failure)
+                                record("core_planning")
+                            hint = ("修正操作以满足原要求。" if requirement.strip() else
+                                    "可另选有控件证据的功能，原预演结果将一并展示。")
+                            raise LaunchError("页面预演未通过。" + hint + str(exc)[-650:]) from exc
                     path = goal.get("entrypoint", "")
                     if not path.endswith((".js", ".mjs", ".cjs")):
                         continue
@@ -678,8 +773,39 @@ def run(model, runtime, worker, requirement, memory, record, stop):
                 return consult(model, "You are the repository research agent.", DISCOVER,
                                {"requirement": requirement, "prior_browser_error": str(
                                    memory.get("superseded_browser_goal", {}).get("result", {}).get("reason", ""))[-650:]},
-                               source, evidence, validate, runtime.inspect_page, save_evidence, max(0, 4 - reads))
-            goals = discover()
+                               source, evidence, validate, runtime.inspect_page, save_evidence, 4)
+            try:
+                goals = discover()
+            except (Cancelled, ProviderUnavailable):
+                raise
+            except LaunchError as exc:
+                pages = {p: info for p, info in evidence["inspected_pages"].items()
+                         if info.get("controls") and info.get("body", "").strip()}
+                if requirement.strip() or not pages:
+                    raise
+                memory["browser_planning_error"] = str(exc)[-800:]
+                record("core_planning")
+                # Quote an observed page and construct the contract around the action chosen by the agent.
+                def browser_goal(proposal):
+                    require(isinstance(proposal, dict), "需要页面操作对象。")
+                    page = proposal.get("page")
+                    require(isinstance(page, str) and page in pages, f"可选页面：{list(pages)[:12]}")
+                    read = proposal.get("read")
+                    require(read in ("text", "value"), "read 可取 text 或 value。")
+                    title = text_field(proposal.get("title"), 180)
+                    expected = text_field(proposal.get("expected"), 650)
+                    return validate({"goals": [{"title": title, "kind": "http", "source": page, "page": page,
+                        "quote": pages[page]["body"].strip()[:120], "expect": title + " → " + expected[:350],
+                        "browser": {"read": read, "steps": proposal.get("steps"), "selector": proposal.get("selector")},
+                        "checks": [{"equals" if read == "value" else "contains": expected}]}]})
+                with observe("demo.browser_replan"):
+                    goals = ask(model, "You are the independent browser scenario planner.",
+                        'Choose one observable user feature from these actual controls. Return ONLY '
+                        '{page,title,steps:[{action,selector,value?}],selector,read:"text"|"value",expected}. '
+                        'Use the actual reachable selectors. Choose another genuine feature if the first cannot run. '
+                        'Check a meaningful changed value or newly visible result. Title in Chinese.',
+                        {"pages": pages, "prior_error": str(exc)[-700:],
+                         "failed_trials": memory.get("browser_trial_failures", [])[-3:]}, browser_goal)
             if any(g.get("capability") == "chromium" for g in goals):
                 record("capability_probe")
                 try:
@@ -700,9 +826,12 @@ def run(model, runtime, worker, requirement, memory, record, stop):
         stop()
         key = str(i + 1)
         row = outcomes.setdefault(key, {"attempts": []})
+        if row.pop("dependency_paused", False) and row["attempts"]:
+            row.setdefault("previous_rounds", []).append(row["attempts"])
+            row["attempts"] = []
         if row.get("status") == "passed":
             continue
-        for path in (goal.get("source"), goal.get("entrypoint")):
+        for path in (goal.get("source"), goal.get("entrypoint"), goal.get("module_path")):
             if path and path not in evidence["documents"]:
                 evidence["documents"].update(read_files(source, [path], {path}))
         demo_entry.bind(goal, goal, evidence["documents"])

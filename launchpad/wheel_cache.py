@@ -2,10 +2,31 @@
 import hashlib
 import json
 import re
+import shutil
+import time
 import urllib.request
 from urllib.parse import urlsplit
 
 from .agents import NoRedirect
+from .telemetry import observe
+
+
+def reusable(cache, receipt, limit):
+    try:
+        filename, expected = json.loads(receipt.read_text(encoding="utf-8"))
+        if not re.fullmatch(r"[A-Za-z0-9_.+-]+\.whl", filename) or not re.fullmatch(r"[0-9a-f]{64}", expected):
+            return None
+        artifact = receipt.parent / filename
+        if artifact.stat().st_size > limit:
+            return None
+        with artifact.open("rb") as stream:
+            if hashlib.file_digest(stream, "sha256").hexdigest() != expected:
+                return None
+        if artifact.parent != cache:
+            shutil.copyfile(artifact, cache / filename)
+        return filename
+    except (ValueError, TypeError, OSError):
+        return None
 
 
 def seed(cache, requirements, architecture, stop, *, max_file_mb=32):
@@ -15,6 +36,7 @@ def seed(cache, requirements, architecture, stop, *, max_file_mb=32):
         from pip._vendor.packaging.tags import compatible_tags, cpython_tags
         from pip._vendor.packaging.utils import parse_wheel_filename
         from pip._vendor.packaging.version import Version
+        from pip._vendor.packaging.specifiers import SpecifierSet
     except ImportError:
         return {}
 
@@ -31,14 +53,28 @@ def seed(cache, requirements, architecture, stop, *, max_file_mb=32):
     saved = {}
     for spec in requirements:
         stop()
-        match = re.fullmatch(r"([a-zA-Z0-9._-]+)(?:==([a-zA-Z0-9.]+))?", spec)
+        match = re.fullmatch(r"([a-zA-Z0-9._-]+)((?:==|>=|<=|~=)[a-zA-Z0-9.]+)?", spec)
         if not match:
             continue  # The Linux resolver handles ranges and transitive dependencies.
-        name, version = match.groups()
+        name, constraint = match.groups()
+        started = time.monotonic()
+        receipt = "pin-" + hashlib.sha256((architecture + ":" + spec).encode()).hexdigest() + ".json"
+        candidates = [cache / receipt]
+        if cache.name.startswith("wheels-"):
+            candidates.extend(p for p in cache.parent.glob("wheels-*/" + receipt) if p.parent != cache)
+        cached = next((found for p in candidates if (found := reusable(cache, p, min(max_file_mb * 1024**2, remaining)))), None)
+        if cached:
+            saved[spec] = cached
+            remaining -= (cache / cached).stat().st_size
+            with observe("demo.wheel_artifact", artifact=cached, bytes=(cache / cached).stat().st_size, reused_checkpoint=True):
+                pass
+            continue
         try:
-            path = name + ("/" + version if version else "")
+            path = name + ("/" + constraint[2:] if constraint and constraint.startswith("==") else "")
             with opener.open(f"https://pypi.org/pypi/{path}/json", timeout=8) as res:
                 metadata = json.loads(res.read(4_000_000))
+            if constraint and Version(metadata["info"]["version"]) not in SpecifierSet(constraint):
+                continue
             choices = []
             for file in metadata["urls"]:
                 filename = file["filename"]
@@ -62,6 +98,8 @@ def seed(cache, requirements, architecture, stop, *, max_file_mb=32):
                 with dest.open("rb") as existing:
                     if hashlib.file_digest(existing, "sha256").hexdigest() == expected:
                         saved[spec] = filename
+                        (cache / receipt).write_text(json.dumps([filename, expected]), encoding="utf-8")
+                        remaining -= size
                         continue
             partial = dest.with_suffix(".part")
             try:
@@ -79,6 +117,10 @@ def seed(cache, requirements, architecture, stop, *, max_file_mb=32):
                 if count == size and digest.hexdigest() == expected:
                     partial.replace(dest)
                     saved[spec] = filename
+                    (cache / receipt).write_text(json.dumps([filename, expected]), encoding="utf-8")
+                    with observe("demo.wheel_artifact", artifact=filename, bytes=count,
+                                 transfer_ms=round((time.monotonic() - started) * 1000)):
+                        pass
             finally:
                 partial.unlink(missing_ok=True)
         except (OSError, ValueError, KeyError):

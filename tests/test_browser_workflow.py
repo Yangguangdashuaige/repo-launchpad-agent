@@ -95,7 +95,8 @@ class BrowserWorkflowTests(unittest.TestCase):
             rt = DemoRuntime(Path(tmp)/"1234567890ab", lambda: None, {})
             rt.on_retry = Mock()
             rt.docker = Mock()
-            with patch.object(rt, "_wheels", side_effect=[RuntimeFailure("docker exec exceeded 150s"), ["ready"]]):
+            with patch.object(rt, "dependency_bytes", side_effect=[0, 1024]), \
+                    patch.object(rt, "_wheels", side_effect=[RuntimeFailure("docker exec exceeded 150s"), ["ready"]]):
                 self.assertEqual(rt.wheels(["Pillow"]), ["ready"])
             rt.on_retry.assert_called_once()
 

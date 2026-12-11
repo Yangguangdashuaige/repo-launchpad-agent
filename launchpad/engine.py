@@ -587,8 +587,14 @@ class Engine:
         if not route:
             try:
                 route = self.checkout(entry, worker, stop)
-            except snapshots.SnapshotLimit:
-                partial(False)
+            except (snapshots.SnapshotLimit, snapshots.SourceUnavailable) as original:
+                memory["whole_checkout_error"] = str(original)[-1200:]
+                try:
+                    partial(False)
+                except (Cancelled, autonomous.ProviderUnavailable):
+                    raise
+                except (LaunchError, OSError) as exc:
+                    raise LaunchError(f"{original}。按需取源也未完成：{exc}") from exc
                 route = "partial"
         return route
 
@@ -600,8 +606,10 @@ class Engine:
             archive_dir = self.store.root / "release-cache"
             archive_dir.mkdir(exist_ok=True)
             cache = archive_dir / f"docs-v2-{entry['commit']}.zip"
-        for path in (git_dir, snap, stage, source):
+        public = entry.get("intake") == "public"
+        for path in ((snap, stage, source) if public else (git_dir, snap, stage, source)):
             remove_managed(worker, path)
+        published = False
         try:
             if cache and cache.is_file():
                 stage.mkdir()
@@ -627,13 +635,22 @@ class Engine:
             require(stage.resolve().is_relative_to(worker.resolve()) and source.resolve().is_relative_to(worker.resolve()),
                     "Checkout paths escaped workspace")
             self.publish_source(stage, source, stop)
+            published = True
             if cache:
                 shutil.copyfile(snap, cached)
                 cached.replace(cache)
             return route
         finally:
             for path in (git_dir, snap, stage, cached):
-                remove_managed(worker, path)
+                if public and path == git_dir and not published:
+                    continue  # An interrupted public fetch may already contain the pinned commit.
+                try:
+                    remove_managed(worker, path)
+                except PermissionError:
+                    if not public:
+                        raise
+                    with observe("source.cleanup", outcome="deferred", reason_code="file_locked"):
+                        pass
 
     @staticmethod
     def publish_source(stage, source, stop):

@@ -537,5 +537,10 @@ class DemoRuntime:
             path = "/tmp/result.txt" if goal["kind"] == "file" else "/tmp/demo.stdout"
             encoded = self.docker("exec", app, "sh", "-ec", 'test "$(wc -c < "$1")" -le 8000 && base64 "$1"', "capture", path)
             raw = base64.b64decode("".join(encoded.split()), validate=True).decode("utf-8")
-            require(raw, "没有获得完整的文本产物（上限 8000 字节）。")
+            if not raw and goal["kind"] == "cli":
+                result_file = self.docker("exec", app, "sh", "-c",
+                                          "if test -s /tmp/result.txt; then echo present; fi")
+                detail = "检测到非空 /tmp/result.txt。" if result_file.strip() == "present" else ""
+                raise replay.RuntimeFailure("CLI 标准输出为空。" + detail + "请将仓库调用的实际结果写到标准输出。")
+            require(raw, f"文本产物 {path} 为空。")
             return [{"output": raw}]

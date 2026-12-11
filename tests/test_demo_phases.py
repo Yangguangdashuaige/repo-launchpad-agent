@@ -44,6 +44,13 @@ class DemoPhaseTests(unittest.TestCase):
         with patch.object(rt, "_wheels", side_effect=Cancelled("stop")), self.assertRaises(Cancelled):
             rt.wheels(["pillow"])
 
+    def test_empty_stdout_with_a_result_file_gives_actionable_capture_feedback(self):
+        rt = DemoRuntime(self.work, lambda: None, {})
+        with patch.object(rt, "docker", side_effect=["", "", "present\n"]), self.assertRaises(PhaseFailure) as error:
+            rt.run_and_capture("demo", self.goal)
+        self.assertEqual(error.exception.phase, "capture")
+        self.assertIn("CLI 标准输出为空。检测到非空 /tmp/result.txt", str(error.exception))
+
     def test_preparation_repairs_leave_functional_budget_available(self):
         recipes = [{**self.recipe, "script": f"python main.py {i}"} for i in range(6)]
         self.model.ask.side_effect = recipes + [{"passed": True, "reason": "实际输出一致"}]

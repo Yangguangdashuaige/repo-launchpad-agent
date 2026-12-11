@@ -294,7 +294,8 @@ The environment installs with npm ci/install, public registry only and install s
 script is POSIX sh running in the isolated container with cwd /repo (otherwise read-only checkout), writable
 /tmp, PYTHONPATH=/repo:/repo/src:/tmp/deps, fixture at /input/sample.txt and optional user sample /input/user.txt.
 Use a real repository CLI/module/server or a short SDK caller. Read the sample as appropriate. Never print an
-expected answer or reimplement the product. For file, use the repository to produce /tmp/result.txt; for http,
+expected answer or reimplement the product. For cli (including an SDK caller), emit the actual result to
+stdout. For file, use the repository to produce /tmp/result.txt; for http,
 start the actual project in the foreground on the specified port. Redis is reachable at hostname redis.
 For png, produce the real /tmp/result.png via the library. Python wheels are installed before execution, do not pip install them in the script. There is no Internet during
 execution. No host resources. You may request {read:[exact paths]} for more source, or return
